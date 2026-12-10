@@ -1,0 +1,63 @@
+name: Generate Shorts
+
+on:
+  workflow_dispatch:
+    inputs:
+      game:
+        description: Game name
+        required: true
+      count:
+        description: Shorts per video
+        default: "3"
+      spacing_hours:
+        description: Hours between scheduled uploads
+        default: "8"
+  # Uncomment to run daily (note: it will reprocess everything in videos/)
+  # schedule:
+  #   - cron: "0 12 * * *"
+
+jobs:
+  shorts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ffmpeg and fonts
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+
+      - name: Write YouTube credentials
+        env:
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_TOKEN: ${{ secrets.YT_TOKEN }}
+        run: |
+          printf '%s' "$YT_CLIENT_SECRET" > client_secret.json
+          printf '%s' "$YT_TOKEN" > token.json
+
+      - name: Generate and upload
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GAME: ${{ inputs.game }}
+          COUNT: ${{ inputs.count }}
+          SPACING: ${{ inputs.spacing_hours }}
+        run: |
+          python shorts_generator.py videos/*.mp4 \
+            --game "$GAME" --count "$COUNT" \
+            --music-dir music --upload --spacing-hours "$SPACING"
+
+      - name: Save rendered shorts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts
+          path: shorts_out/
