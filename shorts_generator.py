@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""
+Cutscene -> YouTube Shorts generator.
+
+Pipeline: detect scenes -> build 20-58s candidate windows -> score for retention
+(motion, loudness, loudness dynamics, cut rate) -> pick top N -> transcribe ->
+Claude writes hook text / title / mood -> pick matching music -> render 9:16
+with ffmpeg -> (optional) upload / schedule on YouTube.
+
+Usage:
+  python shorts_generator.py cutscenes.mp4 --game "God of War" --count 3 \
+      --music-dir music --upload --spacing-hours 8
+"""
+import argparse, datetime as dt, json, random, re, subprocess, tempfile, textwrap, wave
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scenedetect import ContentDetector, detect
+
+MIN_LEN, MAX_LEN = 20, 58          # Shorts must stay under 60s
+MOODS = ["epic", "sad", "tense", "calm", "action", "mystery"]
+FONTS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+]
+
+
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def esc(p):  # escape a path for ffmpeg filter args
+    return str(p).replace("\\", "/").replace(":", "\\:")
+
+
+# ---------- analysis ----------
+def get_scenes(video):
+    scenes = detect(str(video), ContentDetector(threshold=27))
+    return [(s.get_seconds(), e.get_seconds()) for s, e in scenes]
+
+
+def audio_rms_per_sec(video, tmp):
+    wav = Path(tmp) / "a.wav"
+    run(["ffmpeg", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+    with wave.open(str(wav)) as w:
+        data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32)
+    n = len(data) // 16000
+    return np.sqrt((data[: n * 16000].reshape(n, 16000) ** 2).mean(axis=1))
+
+
+def motion_per_sec(video):
+    cap = cv2.VideoCapture(str(video))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    stride = max(1, int(fps / 2))
+    buckets, prev, i = {}, None, 0
+    while cap.grab():
+        if i % stride == 0:
+            ok, frame = cap.retrieve()
+            if ok:
+                g = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if prev is not None:
+                    buckets.setdefault(int(i / fps), []).append(np.abs(g - prev).mean())
+                prev = g
+        i += 1
+    cap.release()
+    n = int(i / fps) + 1
+    return np.array([np.mean(buckets.get(s, [0])) for s in range(n)])
+
+
+def build_windows(scenes):
+    wins = []
+    for i, (s, _) in enumerate(scenes):
+        e, j = s, i
+        while j < len(scenes) and e - s < MIN_LEN:
+            e = scenes[j][1]; j += 1
+        if e - s < MIN_LEN:
+            break
+        while j < len(scenes) and scenes[j][1] - s <= MAX_LEN:
+            e = scenes[j][1]; j += 1
+        wins.append((s, min(e, s + MAX_LEN)))
+    return wins
+
+
+def norm(x):
+    x = np.array(x, dtype=float)
+    return (x - x.min()) / (x.max() - x.min() + 1e-9)
+
+
+def pick_clips(video, count, tmp):
+    scenes = get_scenes(video)
+    wins = build_windows(scenes)
+    if not wins:
+        return []
+    rms, mot = audio_rms_per_sec(video, tmp), motion_per_sec(video)
+    feats = []
+    for s, e in wins:
+        a, b = int(s), int(e)
+        r, m = rms[a:b], mot[a:b]
+        cuts = sum(1 for cs, _ in scenes if s <= cs < e) / (e - s)
+        feats.append([m.mean() if len(m) else 0, r.mean() if len(r) else 0,
+                      r.std() if len(r) else 0, cuts])
+    f = np.array(feats)
+    score = 0.35 * norm(f[:, 0]) + 0.35 * norm(f[:, 1]) + 0.15 * norm(f[:, 2]) + 0.15 * norm(f[:, 3])
+    chosen = []
+    for idx in np.argsort(-score):
+        s, e = wins[idx]
+        if all(e <= cs or s >= ce for cs, ce, _ in chosen):   # no overlap
+            chosen.append((s, e, float(score[idx])))
+        if len(chosen) == count:
+            break
+    return chosen
+
+
+# ---------- text + metadata ----------
+def transcribe(video, start, end, tmp):
+    try:
+        from faster_whisper import WhisperModel
+        clip = Path(tmp) / "t.wav"
+        run(["ffmpeg", "-y", "-ss", str(start), "-t", str(end - start), "-i", str(video),
+             "-vn", "-ac", "1", "-ar", "16000", str(clip)])
+        segs, _ = WhisperModel("base", compute_type="int8").transcribe(str(clip))
+        return " ".join(s.text for s in segs)[:2000]
+    except Exception:
+        return ""
+
+
+def make_metadata(game, transcript):
+    fallback = {"hook": f"This {game} cutscene hits different", "mood": "epic",
+                "title": f"{game} cutscene that gives me chills",
+                "description": f"Best moments from {game}.", "tags": [game, "gaming", "cutscene"]}
+    try:
+        import anthropic
+        msg = anthropic.Anthropic().messages.create(
+            model="claude-sonnet-5-5", max_tokens=500,
+            messages=[{"role": "user", "content":
+                f"Game: {game}\nCutscene transcript (may be empty): {transcript}\n\n"
+                "Write YouTube Shorts metadata. Reply with ONLY JSON: "
+                '{"hook": "<=8 word on-screen text that creates curiosity", '
+                f'"mood": one of {MOODS}, "title": "<=70 chars, no hashtags", '
+                '"description": "1-2 sentences", "tags": ["5-8 tags"]}. '
+                "Do not spoil the ending in the hook."}])
+        return json.loads(re.search(r"\{.*\}", msg.content[0].text, re.S).group(0))
+    except Exception:
+        return fallback
+
+
+def pick_music(music_dir, mood):
+    if not music_dir:
+        return None
+    root = Path(music_dir)
+    pool = list((root / mood).glob("*.mp3")) + list((root / mood).glob("*.wav"))
+    pool = pool or [p for p in root.rglob("*") if p.suffix.lower() in (".mp3", ".wav", ".m4a")]
+    return random.choice(pool) if pool else None
+
+
+# ---------- render ----------
+def render(video, start, end, hook, game, music, out, font):
+    dur = end - start
+    tmp = Path(tempfile.mkdtemp())
+    hook_f, tag_f = tmp / "hook.txt", tmp / "tag.txt"
+    hook_f.write_text(textwrap.fill(hook.upper(), 18))
+    tag_f.write_text(game)
+    style = f"fontfile='{esc(font)}':fontcolor=white:borderw=5:bordercolor=black:x=(w-text_w)/2"
+    vf = (
+        "[0:v]split[a][b];"
+        "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];"
+        "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
+        f"drawtext=textfile='{esc(hook_f)}':fontsize=72:line_spacing=12:y=260:"
+        f"enable='between(t,0.3,5)':{style},"
+        f"drawtext=textfile='{esc(tag_f)}':fontsize=44:y=h-300:{style}[v]"
+    )
+    cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(dur), "-i", str(video)]
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", str(music)]
+        af = (f"[1:a]atrim=duration={dur},asetpts=PTS-STARTPTS,volume=0.22,"
+              f"afade=t=in:d=1,afade=t=out:st={dur - 1.5}:d=1.5[m];"
+              "[0:a][m]amix=inputs=2:duration=first:normalize=0[a]")
+        cmd += ["-filter_complex", vf + ";" + af, "-map", "[v]", "-map", "[a]"]
+    else:
+        cmd += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
+    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-t", str(dur), str(out)]
+    run(cmd)
+
+
+# ---------- youtube ----------
+def yt_service():
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+    scopes = ["https://www.googleapis.com/auth/youtube.upload"]
+    creds = None
+    if Path("token.json").exists():
+        creds = Credentials.from_authorized_user_file("token.json", scopes)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            creds = InstalledAppFlow.from_client_secrets_file("client_secret.json", scopes).run_local_server(port=0)
+        Path("token.json").write_text(creds.to_json())
+    return build("youtube", "v3", credentials=creds)
+
+
+def upload(yt, path, meta, privacy, publish_at=None):
+    from googleapiclient.http import MediaFileUpload
+    status = {"privacyStatus": "private" if publish_at else privacy, "selfDeclaredMadeForKids": False}
+    if publish_at:
+        status["publishAt"] = publish_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    body = {"snippet": {"title": (meta["title"] + " #Shorts")[:100],
+                        "description": meta["description"] + "\n\n#Shorts #gaming",
+                        "tags": meta["tags"], "categoryId": "20"},
+            "status": status}
+    req = yt.videos().insert(part="snippet,status", body=body,
+                             media_body=MediaFileUpload(str(path), chunksize=-1, resumable=True))
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+    return resp["id"]
+
+
+# ---------- main ----------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("videos", nargs="+")
+    ap.add_argument("--game", required=True)
+    ap.add_argument("--count", type=int, default=3, help="shorts per video")
+    ap.add_argument("--music-dir", help="folder with mood subfolders: epic/ sad/ tense/ ...")
+    ap.add_argument("--out", default="shorts_out")
+    ap.add_argument("--font", default=next((f for f in FONTS if Path(f).exists()), FONTS[0]))
+    ap.add_argument("--upload", action="store_true")
+    ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
+    ap.add_argument("--spacing-hours", type=float, default=0, help="schedule uploads this far apart")
+    a = ap.parse_args()
+
+    Path(a.out).mkdir(exist_ok=True)
+    yt = yt_service() if a.upload else None
+    when = dt.datetime.utcnow() + dt.timedelta(hours=1)
+
+    for video in a.videos:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips = pick_clips(video, a.count, tmp)
+            for n, (s, e, score) in enumerate(clips, 1):
+                meta = make_metadata(a.game, transcribe(video, s, e, tmp))
+                music = pick_music(a.music_dir, meta.get("mood", "epic"))
+                out = Path(a.out) / f"{Path(video).stem}_short{n}.mp4"
+                render(video, s, e, meta["hook"], a.game, music, out, a.font)
+                print(f"[{n}] {out} ({s:.0f}-{e:.0f}s, score {score:.2f}) '{meta['hook']}'")
+                if yt:
+                    sched = when if a.spacing_hours else None
+                    vid = upload(yt, out, meta, a.privacy, sched)
+                    print(f"    uploaded: https://youtube.com/shorts/{vid}")
+                    when += dt.timedelta(hours=a.spacing_hours)
+
+
+if __name__ == "__main__":
+    main()
