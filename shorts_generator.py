@@ -126,7 +126,51 @@ def transcribe(video, start, end, tmp):
         return ""
 
 
-def make_metadata(game, transcript):
+def grab_frames(video, times):
+    """Return Claude image blocks for frames at the given times (seconds)."""
+    import base64
+    cap = cv2.VideoCapture(str(video))
+    blocks = []
+    for t in times:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok, fr = cap.read()
+        if ok:
+            fr = cv2.resize(fr, (768, int(768 * fr.shape[0] / fr.shape[1])))
+            b64 = base64.b64encode(cv2.imencode(".jpg", fr)[1]).decode()
+            blocks.append({"type": "image", "source": {"type": "base64",
+                           "media_type": "image/jpeg", "data": b64}})
+    cap.release()
+    return blocks
+
+
+def detect_game(video, transcript=""):
+    """Identify the game from frames + transcript + filename. Falls back to the filename."""
+    cap = cv2.VideoCapture(str(video))
+    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / (cap.get(cv2.CAP_PROP_FPS) or 30)
+    cap.release()
+    guess = re.sub(r"[_\-]+", " ", Path(video).stem).strip()
+    try:
+        import anthropic
+        content = grab_frames(video, [dur * f for f in (0.1, 0.35, 0.6, 0.85)])
+        content.append({"type": "text", "text":
+            f"Frames from a video game cutscene. Filename: {guess}\n"
+            f"Dialogue transcript (may be empty): {transcript[:800]}\n\n"
+            "Identify the game. Use logos, UI, character designs, art style and dialogue. "
+            'Reply ONLY with JSON: {"game": "exact title or Unknown", '
+            '"confidence": "high|medium|low"}. Do not guess if unsure.'})
+        msg = anthropic.Anthropic().messages.create(
+            model="claude-sonnet-5-5", max_tokens=100,
+            messages=[{"role": "user", "content": content}])
+        d = json.loads(re.search(r"\{.*\}", msg.content[0].text, re.S).group(0))
+        if d.get("game", "Unknown") != "Unknown" and d.get("confidence") != "low":
+            return d["game"]
+    except Exception:
+        pass
+    print(f"  ! Could not identify the game; using '{guess}'. Pass --game to set it.")
+    return guess
+
+
+def make_metadata(game, transcript, frames=None):
     fallback = {"hook": f"This {game} cutscene hits different", "mood": "epic",
                 "title": f"{game} cutscene that gives me chills",
                 "description": f"Best moments from {game}.", "tags": [game, "gaming", "cutscene"]}
@@ -134,13 +178,14 @@ def make_metadata(game, transcript):
         import anthropic
         msg = anthropic.Anthropic().messages.create(
             model="claude-sonnet-5-5", max_tokens=500,
-            messages=[{"role": "user", "content":
-                f"Game: {game}\nCutscene transcript (may be empty): {transcript}\n\n"
+            messages=[{"role": "user", "content": (frames or []) + [{"type": "text", "text":
+                f"Game: {game}\nCutscene transcript (may be empty): {transcript}\n"
+                "The images are frames from this clip; make the hook match what is on screen.\n\n"
                 "Write YouTube Shorts metadata. Reply with ONLY JSON: "
                 '{"hook": "<=8 word on-screen text that creates curiosity", '
                 f'"mood": one of {MOODS}, "title": "<=70 chars, no hashtags", '
                 '"description": "1-2 sentences", "tags": ["5-8 tags"]}. '
-                "Do not spoil the ending in the hook."}])
+                "Do not spoil the ending in the hook."}]}])
         return json.loads(re.search(r"\{.*\}", msg.content[0].text, re.S).group(0))
     except Exception:
         return fallback
@@ -225,7 +270,7 @@ def upload(yt, path, meta, privacy, publish_at=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("videos", nargs="+")
-    ap.add_argument("--game", required=True)
+    ap.add_argument("--game", help="leave out to auto-detect from the video")
     ap.add_argument("--count", type=int, default=3, help="shorts per video")
     ap.add_argument("--music-dir", help="folder with mood subfolders: epic/ sad/ tense/ ...")
     ap.add_argument("--out", default="shorts_out")
@@ -242,11 +287,17 @@ def main():
     for video in a.videos:
         with tempfile.TemporaryDirectory() as tmp:
             clips = pick_clips(video, a.count, tmp)
+            game = a.game
             for n, (s, e, score) in enumerate(clips, 1):
-                meta = make_metadata(a.game, transcribe(video, s, e, tmp))
+                transcript = transcribe(video, s, e, tmp)
+                if not game:
+                    game = detect_game(video, transcript)
+                    print(f"Game: {game}")
+                frames = grab_frames(video, [s + (e - s) * f for f in (0.2, 0.5, 0.8)])
+                meta = make_metadata(game, transcript, frames)
                 music = pick_music(a.music_dir, meta.get("mood", "epic"))
                 out = Path(a.out) / f"{Path(video).stem}_short{n}.mp4"
-                render(video, s, e, meta["hook"], a.game, music, out, a.font)
+                render(video, s, e, meta["hook"], game, music, out, a.font)
                 print(f"[{n}] {out} ({s:.0f}-{e:.0f}s, score {score:.2f}) '{meta['hook']}'")
                 if yt:
                     sched = when if a.spacing_hours else None
