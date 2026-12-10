@@ -1,35 +1,31 @@
-name: Generate Shorts
+name: Shorts queue
 
 on:
+  schedule:
+    - cron: "0 6 * * *"      # checks once a day; only does work when Shorts are running low
   workflow_dispatch:
     inputs:
-      game:
-        description: Game name (leave empty to auto-detect)
-        required: false
-      drive_url:
-        description: Google Drive file or folder link (shared as "Anyone with the link")
-        required: true
       count:
-        description: Shorts per video
+        description: Shorts per video (keep at 6 or fewer, YouTube quota)
         default: "3"
       publish_time:
-        description: Daily publish time, 24h HH:MM (e.g. 15:00 = 3 PM)
+        description: Daily publish time, 24h HH:MM (15:00 = 3 PM)
         default: "15:00"
       timezone:
-        description: Timezone for the publish time (e.g. America/New_York, Asia/Kolkata)
+        description: e.g. America/New_York, Asia/Kolkata
         default: "UTC"
-  # Uncomment to run daily (note: it needs a fixed drive_url, so hardcode it first)
-  # schedule:
-  #   - cron: "0 12 * * *"
+
+permissions:
+  contents: write
+
+concurrency: shorts-queue
 
 jobs:
-  shorts:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          lfs: true
 
       - uses: actions/setup-python@v5
         with:
@@ -42,19 +38,6 @@ jobs:
       - name: Install Python deps
         run: pip install -r requirements.txt
 
-      - name: Download videos from Google Drive
-        env:
-          DRIVE_URL: ${{ inputs.drive_url }}
-        run: |
-          pip install gdown
-          mkdir -p videos
-          if [[ "$DRIVE_URL" == *"/folders/"* ]]; then
-            gdown --folder "$DRIVE_URL" -O videos
-          else
-            gdown --fuzzy "$DRIVE_URL" -O videos/input.mp4
-          fi
-          find videos -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \)
-
       - name: Write YouTube credentials
         env:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -63,22 +46,26 @@ jobs:
           printf '%s' "$YT_CLIENT_SECRET" > client_secret.json
           printf '%s' "$YT_TOKEN" > token.json
 
-      - name: Generate and upload
+      - name: Process next queue item
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GAME: ${{ inputs.game }}
-          COUNT: ${{ inputs.count }}
-          PUBLISH_TIME: ${{ inputs.publish_time }}
-          TZNAME: ${{ inputs.timezone }}
-        run: |
-          python shorts_generator.py $(find videos -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \)) \
-            --game "$GAME" --count "$COUNT" \
-            --music-dir music --upload \
-            --daily-at "$PUBLISH_TIME" --timezone "$TZNAME"
+          COUNT: ${{ inputs.count || '3' }}
+          PUBLISH_TIME: ${{ inputs.publish_time || '15:00' }}
+          TZNAME: ${{ inputs.timezone || vars.TIMEZONE || 'UTC' }}
+        run: python queue_runner.py
 
-      - name: Save rendered shorts
+      - name: Save queue state
+        if: always()
+        run: |
+          git config user.name "shorts-bot"
+          git config user.email "shorts-bot@users.noreply.github.com"
+          if [ -f state.json ]; then git add state.json; fi
+          git diff --cached --quiet || { git commit -m "Update queue state"; git push; }
+
+      - name: Keep rendered shorts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: shorts
           path: shorts_out/
+          if-no-files-found: ignore
