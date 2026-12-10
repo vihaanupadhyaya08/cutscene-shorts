@@ -1,0 +1,6 @@
+# One Google Drive link per line (file or folder, shared as "Anyone with the link").
+# Optional: add " | Game Name" after the link. Leave it off to auto-detect.
+# Lines starting with # are ignored. Processed top to bottom.
+#
+# https://drive.google.com/file/d/XXXXXXXX/view | Elden Ring
+# https://drive.google.com/drive/folders/YYYYYYYY
