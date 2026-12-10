@@ -266,13 +266,16 @@ def upload(yt, path, meta, privacy, publish_at=None):
     return resp["id"]
 
 
-def first_slot(hhmm, tz):
-    """Next occurrence of HH:MM in the given timezone, at least 1 hour from now."""
+def first_slot(hhmm, tz, after=None):
+    """Next HH:MM in the timezone that is >= 1 hour from now and later than `after`."""
     from zoneinfo import ZoneInfo
     h, m = map(int, hhmm.split(":"))
     now = dt.datetime.now(ZoneInfo(tz))
     slot = now.replace(hour=h, minute=m, second=0, microsecond=0)
-    if slot < now + dt.timedelta(hours=1):
+    floor = now + dt.timedelta(hours=1)
+    if after:
+        floor = max(floor, after)
+    while slot <= floor:
         slot += dt.timedelta(days=1)
     return slot
 
@@ -310,12 +313,19 @@ def main():
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     ap.add_argument("--daily-at", default="15:00", help="publish time HH:MM (24h), one short per day")
     ap.add_argument("--timezone", default="UTC", help="e.g. America/New_York, Europe/London, Asia/Kolkata")
+    ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
+    ap.add_argument("--report", help="write a JSON summary here when finished")
     a = ap.parse_args()
 
     Path(a.out).mkdir(exist_ok=True)
     yt = yt_service() if a.upload else None
-    slot = first_slot(a.daily_at, a.timezone)
+    after = dt.datetime.fromisoformat(a.after) if a.after else None
+    slot = first_slot(a.daily_at, a.timezone, after)
     failed = 0
+    stats = {"uploaded": 0, "failed": 0, "last_slot_utc": None}
+    if a.report:
+        import atexit   # runs even when we exit early (e.g. quota reached)
+        atexit.register(lambda: Path(a.report).write_text(json.dumps(stats)))
 
     for video in a.videos:
         with tempfile.TemporaryDirectory() as tmp:
@@ -336,9 +346,12 @@ def main():
                     vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
                     if vid:
                         print(f"    uploaded, goes live {slot:%Y-%m-%d %H:%M %Z}: https://youtube.com/shorts/{vid}")
+                        stats["uploaded"] += 1
+                        stats["last_slot_utc"] = slot.astimezone(dt.timezone.utc).isoformat()
                         slot += dt.timedelta(days=1)   # next short = next day, same time
                     else:
                         failed += 1
+                        stats["failed"] += 1
     if failed:
         raise SystemExit(f"{failed} upload(s) failed after 3 attempts each")
 
