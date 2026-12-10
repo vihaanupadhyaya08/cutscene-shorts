@@ -6,13 +6,16 @@ on:
       game:
         description: Game name
         required: true
+      drive_url:
+        description: Google Drive file or folder link (shared as "Anyone with the link")
+        required: true
       count:
         description: Shorts per video
         default: "3"
       spacing_hours:
         description: Hours between scheduled uploads
         default: "8"
-  # Uncomment to run daily (note: it will reprocess everything in videos/)
+  # Uncomment to run daily (note: it needs a fixed drive_url, so hardcode it first)
   # schedule:
   #   - cron: "0 12 * * *"
 
@@ -36,6 +39,19 @@ jobs:
       - name: Install Python deps
         run: pip install -r requirements.txt
 
+      - name: Download videos from Google Drive
+        env:
+          DRIVE_URL: ${{ inputs.drive_url }}
+        run: |
+          pip install gdown
+          mkdir -p videos
+          if [[ "$DRIVE_URL" == *"/folders/"* ]]; then
+            gdown --folder "$DRIVE_URL" -O videos
+          else
+            gdown --fuzzy "$DRIVE_URL" -O videos/input.mp4
+          fi
+          find videos -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \)
+
       - name: Write YouTube credentials
         env:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -51,7 +67,7 @@ jobs:
           COUNT: ${{ inputs.count }}
           SPACING: ${{ inputs.spacing_hours }}
         run: |
-          python shorts_generator.py videos/*.mp4 \
+          python shorts_generator.py $(find videos -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \)) \
             --game "$GAME" --count "$COUNT" \
             --music-dir music --upload --spacing-hours "$SPACING"
 
