@@ -4,17 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       game:
-        description: Game name
-        required: true
+        description: Game name (leave empty to auto-detect)
+        required: false
       drive_url:
         description: Google Drive file or folder link (shared as "Anyone with the link")
         required: true
       count:
         description: Shorts per video
         default: "3"
-      spacing_hours:
-        description: Hours between scheduled uploads
-        default: "8"
+      publish_time:
+        description: Daily publish time, 24h HH:MM (e.g. 15:00 = 3 PM)
+        default: "15:00"
+      timezone:
+        description: Timezone for the publish time (e.g. America/New_York, Asia/Kolkata)
+        default: "UTC"
   # Uncomment to run daily (note: it needs a fixed drive_url, so hardcode it first)
   # schedule:
   #   - cron: "0 12 * * *"
@@ -65,11 +68,13 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GAME: ${{ inputs.game }}
           COUNT: ${{ inputs.count }}
-          SPACING: ${{ inputs.spacing_hours }}
+          PUBLISH_TIME: ${{ inputs.publish_time }}
+          TZNAME: ${{ inputs.timezone }}
         run: |
           python shorts_generator.py $(find videos -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \)) \
             --game "$GAME" --count "$COUNT" \
-            --music-dir music --upload --spacing-hours "$SPACING"
+            --music-dir music --upload \
+            --daily-at "$PUBLISH_TIME" --timezone "$TZNAME"
 
       - name: Save rendered shorts
         if: always()
