@@ -266,6 +266,37 @@ def upload(yt, path, meta, privacy, publish_at=None):
     return resp["id"]
 
 
+def first_slot(hhmm, tz):
+    """Next occurrence of HH:MM in the given timezone, at least 1 hour from now."""
+    from zoneinfo import ZoneInfo
+    h, m = map(int, hhmm.split(":"))
+    now = dt.datetime.now(ZoneInfo(tz))
+    slot = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if slot < now + dt.timedelta(hours=1):
+        slot += dt.timedelta(days=1)
+    return slot
+
+
+def upload_with_retry(yt, path, meta, privacy, publish_at, tries=3):
+    """Try up to `tries` times. Returns the video id, or None if every attempt failed."""
+    import time
+    from googleapiclient.errors import HttpError
+    for attempt in range(1, tries + 1):
+        try:
+            return upload(yt, path, meta, privacy, publish_at)
+        except HttpError as ex:
+            if ex.resp.status == 403 and b"quota" in ex.content.lower():
+                raise SystemExit("YouTube daily quota reached. Run again tomorrow.")
+            err = ex
+        except Exception as ex:
+            err = ex
+        print(f"    upload attempt {attempt}/{tries} failed: {err}")
+        if attempt < tries:
+            time.sleep(30 * attempt)
+    print(f"    giving up on {path} after {tries} attempts")
+    return None
+
+
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser()
@@ -277,12 +308,14 @@ def main():
     ap.add_argument("--font", default=next((f for f in FONTS if Path(f).exists()), FONTS[0]))
     ap.add_argument("--upload", action="store_true")
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
-    ap.add_argument("--spacing-hours", type=float, default=0, help="schedule uploads this far apart")
+    ap.add_argument("--daily-at", default="15:00", help="publish time HH:MM (24h), one short per day")
+    ap.add_argument("--timezone", default="UTC", help="e.g. America/New_York, Europe/London, Asia/Kolkata")
     a = ap.parse_args()
 
     Path(a.out).mkdir(exist_ok=True)
     yt = yt_service() if a.upload else None
-    when = dt.datetime.utcnow() + dt.timedelta(hours=1)
+    slot = first_slot(a.daily_at, a.timezone)
+    failed = 0
 
     for video in a.videos:
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,10 +333,14 @@ def main():
                 render(video, s, e, meta["hook"], game, music, out, a.font)
                 print(f"[{n}] {out} ({s:.0f}-{e:.0f}s, score {score:.2f}) '{meta['hook']}'")
                 if yt:
-                    sched = when if a.spacing_hours else None
-                    vid = upload(yt, out, meta, a.privacy, sched)
-                    print(f"    uploaded: https://youtube.com/shorts/{vid}")
-                    when += dt.timedelta(hours=a.spacing_hours)
+                    vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
+                    if vid:
+                        print(f"    uploaded, goes live {slot:%Y-%m-%d %H:%M %Z}: https://youtube.com/shorts/{vid}")
+                        slot += dt.timedelta(days=1)   # next short = next day, same time
+                    else:
+                        failed += 1
+    if failed:
+        raise SystemExit(f"{failed} upload(s) failed after 3 attempts each")
 
 
 if __name__ == "__main__":
