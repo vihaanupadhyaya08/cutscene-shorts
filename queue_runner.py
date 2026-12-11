@@ -56,7 +56,7 @@ def main():
         cmd = [sys.executable, "shorts_generator.py", *videos,
                "--count", os.environ.get("COUNT", "3"), "--music-dir", "music", "--upload",
                "--daily-at", os.environ.get("PUBLISH_TIME", "15:00"),
-               "--timezone", os.environ.get("TZNAME", "UTC"), "--report", str(REPORT)]
+               "--timezone", os.environ.get("TZNAME", "Asia/Kolkata"), "--report", str(REPORT)]
         if game:
             cmd += ["--game", game]
         if busy and busy > now:
