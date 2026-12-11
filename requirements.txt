@@ -6,3 +6,5 @@ anthropic
 google-api-python-client
 google-auth-oauthlib
 gdown
+tzdata
+yt-dlp[default]
