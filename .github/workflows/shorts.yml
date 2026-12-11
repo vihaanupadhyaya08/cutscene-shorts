@@ -38,17 +38,12 @@ jobs:
       - name: Install Python deps
         run: pip install -r requirements.txt
 
-      - name: Write YouTube credentials
-        env:
-          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
-          YT_TOKEN: ${{ secrets.YT_TOKEN }}
-        run: |
-          printf '%s' "$YT_CLIENT_SECRET" > client_secret.json
-          printf '%s' "$YT_TOKEN" > token.json
-
       - name: Process next queue item
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           COUNT: ${{ inputs.count || '3' }}
           PUBLISH_TIME: ${{ inputs.publish_time || '15:00' }}
           TZNAME: ${{ inputs.timezone || vars.TIMEZONE || 'UTC' }}
