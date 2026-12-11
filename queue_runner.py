@@ -76,6 +76,7 @@ def download(url, dest):
 
 def main():
     state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "busy_until": None}
+    state.setdefault("progress", {})
     busy = dt.datetime.fromisoformat(state["busy_until"]) if state["busy_until"] else None
     if busy and busy - now > dt.timedelta(hours=24):
         print(f"Shorts already scheduled until {busy:%Y-%m-%d %H:%M} UTC. Nothing to do.")
@@ -106,7 +107,8 @@ def main():
         return 1
     with tmp_ctx:
         cmd = [sys.executable, "shorts_generator.py", *videos,
-               "--count", os.environ.get("COUNT", "3"), "--music-dir", "music", "--upload",
+               "--count", os.environ.get("COUNT", "auto"), "--per-run", os.environ.get("PER_RUN", "6"),
+               "--skip", str(state.setdefault("progress", {}).get(url, 0)), "--music-dir", "music", "--upload",
                "--daily-at", os.environ.get("PUBLISH_TIME", "15:00"),
                "--timezone", os.environ.get("TZNAME", "Asia/Kolkata"), "--report", str(REPORT)]
         if game:
@@ -119,10 +121,16 @@ def main():
 
     report = json.loads(REPORT.read_text()) if REPORT.exists() else {}
     if report.get("uploaded", 0) > 0:        # at least one Short is scheduled: this link is done
-        state["done"].append(url)
         state["busy_until"] = report["last_slot_utc"]
+        if report.get("end", 0) < report.get("total", 0):     # more good clips left in this link
+            state["progress"][url] = report["end"]
+            print(f"Batch done: {report['end']} of {report['total']} clips. More follow on the next runs.")
+        else:
+            state["done"].append(url)
+            state["progress"].pop(url, None)
+            print("This link is finished.")
         STATE.write_text(json.dumps(state, indent=2))
-        print(f"Done. Next batch starts when Shorts run low (scheduled until {state['busy_until']}).")
+        print(f"Shorts are scheduled until {state['busy_until']}.")
     else:
         print("Nothing was uploaded; this link stays in the queue and will be retried.")
     return rc
