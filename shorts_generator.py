@@ -237,6 +237,14 @@ def yt_service():
     from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
     scopes = ["https://www.googleapis.com/auth/youtube.upload"]
+    import os
+    if os.environ.get("YT_REFRESH_TOKEN"):   # key-based login (used by GitHub Actions)
+        creds = Credentials(None, refresh_token=os.environ["YT_REFRESH_TOKEN"],
+                            token_uri="https://oauth2.googleapis.com/token",
+                            client_id=os.environ["YT_CLIENT_ID"],
+                            client_secret=os.environ["YT_CLIENT_SECRET"], scopes=scopes)
+        creds.refresh(Request())
+        return build("youtube", "v3", credentials=creds)
     creds = None
     if Path("token.json").exists():
         creds = Credentials.from_authorized_user_file("token.json", scopes)
