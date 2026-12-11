@@ -355,7 +355,7 @@ def upload_with_retry(yt, path, meta, privacy, publish_at, tries=3):
 # ---------- main ----------
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("videos", nargs="+")
+    ap.add_argument("videos", nargs="*")
     ap.add_argument("--game", help="leave out to auto-detect from the video")
     ap.add_argument("--count", default="auto", help='Shorts per video: a number, or "auto" (about 1 per 4 min)')
     ap.add_argument("--per-run", type=int, default=6, help="max uploads per run (YouTube quota)")
@@ -370,7 +370,20 @@ def main():
     ap.add_argument("--credit", help="credit line appended to every description")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
+    ap.add_argument("--analyze-json", help="analyse the videos, write their ranked clips here, then stop")
+    ap.add_argument("--jobs", help="JSON list of clips to render and upload (used by the queue runner)")
     a = ap.parse_args()
+
+    if a.analyze_json:                      # analysis only: rank the best clips of each video
+        out = {}
+        for video in a.videos:
+            with tempfile.TemporaryDirectory() as tmp:
+                total = auto_count(video) if a.count == "auto" else int(a.count)
+                clips = pick_clips(video, total, tmp)
+            game = a.game or (detect_game(video, "") if clips else "")
+            out[video] = {"game": game, "clips": [[n, s_, e_, sc] for n, (s_, e_, sc) in enumerate(clips, 1)]}
+        Path(a.analyze_json).write_text(json.dumps(out))
+        return
 
     Path(a.out).mkdir(exist_ok=True)
     yt = yt_service() if a.upload else None
@@ -382,34 +395,38 @@ def main():
         import atexit   # runs even when we exit early (e.g. quota reached)
         atexit.register(lambda: Path(a.report).write_text(json.dumps(stats)))
 
-    # pass 1: analyse every video and rank its best clips (best first)
-    plan = []
-    for video in a.videos:
-        with tempfile.TemporaryDirectory() as tmp:
-            total = auto_count(video) if a.count == "auto" else int(a.count)
-            for n, (s, e, score) in enumerate(pick_clips(video, total, tmp), 1):
-                plan.append((video, n, s, e, score))
-    batch = plan[a.skip:a.skip + a.per_run]
-    stats["total"], stats["end"] = len(plan), a.skip + len(batch)
-    print(f"{len(plan)} good clips found; making {len(batch)} now (clips {a.skip + 1}-{stats['end']}).")
+    if a.jobs:                              # clips chosen by the queue runner
+        batch = json.loads(Path(a.jobs).read_text())
+        stats["total"] = stats["end"] = len(batch)
+    else:                                   # standalone: analyse, then take this run's slice
+        plan = []
+        for video in a.videos:
+            with tempfile.TemporaryDirectory() as tmp:
+                total = auto_count(video) if a.count == "auto" else int(a.count)
+                for n, (s_, e_, sc) in enumerate(pick_clips(video, total, tmp), 1):
+                    plan.append({"video": video, "n": n, "s": s_, "e": e_, "score": sc,
+                                 "game": a.game, "credit": a.credit})
+        batch = plan[a.skip:a.skip + a.per_run]
+        stats["total"], stats["end"] = len(plan), a.skip + len(batch)
+        print(f"{len(plan)} good clips found; making {len(batch)} now (clips {a.skip + 1}-{stats['end']}).")
 
-    # pass 2: render and upload this batch
     games = {}
     with tempfile.TemporaryDirectory() as tmp:
-        for video, n, s, e, score in batch:
-            transcript = transcribe(video, s, e, tmp)
-            game = a.game or games.get(video)
+        for job in batch:
+            video, n, s_, e_ = job["video"], job["n"], job["s"], job["e"]
+            transcript = transcribe(video, s_, e_, tmp)
+            game = job.get("game") or games.get(video)
             if not game:
                 game = games[video] = detect_game(video, transcript)
                 print(f"Game: {game}")
-            frames = grab_frames(video, [s + (e - s) * f for f in (0.2, 0.5, 0.8)])
+            frames = grab_frames(video, [s_ + (e_ - s_) * f for f in (0.2, 0.5, 0.8)])
             meta = make_metadata(game, transcript, frames)
-            if a.credit:
-                meta["description"] += "\n\n" + a.credit
+            if job.get("credit"):
+                meta["description"] += "\n\n" + job["credit"]
             music = pick_music(a.music_dir, meta.get("mood", "epic"))
-            out = Path(a.out) / f"{Path(video).stem}_short{n}.mp4"
-            render(video, s, e, meta["hook"], game, music, out, a.font)
-            print(f"[{n}] {out} ({s:.0f}-{e:.0f}s, score {score:.2f}) '{meta['hook']}'")
+            out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
+            render(video, s_, e_, meta["hook"], game, music, out, a.font)
+            print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s) '{meta['hook']}'")
             if yt:
                 vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
                 if vid:
