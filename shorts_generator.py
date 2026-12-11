@@ -143,6 +143,34 @@ def grab_frames(video, times):
     return blocks
 
 
+def llm(content):
+    """Ask an AI model (images + text). Uses Gemini (free tier) if GEMINI_API_KEY is set,
+    otherwise Claude if ANTHROPIC_API_KEY is set. Raises if neither is available."""
+    import os
+    if os.environ.get("GEMINI_API_KEY"):
+        import urllib.request
+        parts = []
+        for c in content:
+            if c["type"] == "image":
+                parts.append({"inline_data": {"mime_type": c["source"]["media_type"],
+                                              "data": c["source"]["data"]}})
+            else:
+                parts.append({"text": c["text"]})
+        model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=json.dumps({"contents": [{"parts": parts}]}).encode(),
+            headers={"Content-Type": "application/json",
+                     "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
+    import anthropic
+    msg = anthropic.Anthropic().messages.create(
+        model="claude-sonnet-5-5", max_tokens=500,
+        messages=[{"role": "user", "content": content}])
+    return msg.content[0].text
+
+
 def detect_game(video, transcript=""):
     """Identify the game from frames + transcript + filename. Falls back to the filename."""
     cap = cv2.VideoCapture(str(video))
@@ -150,7 +178,6 @@ def detect_game(video, transcript=""):
     cap.release()
     guess = re.sub(r"[_\-]+", " ", Path(video).stem).strip()
     try:
-        import anthropic
         content = grab_frames(video, [dur * f for f in (0.1, 0.35, 0.6, 0.85)])
         content.append({"type": "text", "text":
             f"Frames from a video game cutscene. Filename: {guess}\n"
@@ -158,10 +185,7 @@ def detect_game(video, transcript=""):
             "Identify the game. Use logos, UI, character designs, art style and dialogue. "
             'Reply ONLY with JSON: {"game": "exact title or Unknown", '
             '"confidence": "high|medium|low"}. Do not guess if unsure.'})
-        msg = anthropic.Anthropic().messages.create(
-            model="claude-sonnet-5-5", max_tokens=100,
-            messages=[{"role": "user", "content": content}])
-        d = json.loads(re.search(r"\{.*\}", msg.content[0].text, re.S).group(0))
+        d = json.loads(re.search(r"\{.*\}", llm(content), re.S).group(0))
         if d.get("game", "Unknown") != "Unknown" and d.get("confidence") != "low":
             return d["game"]
     except Exception:
@@ -175,18 +199,14 @@ def make_metadata(game, transcript, frames=None):
                 "title": f"{game} cutscene that gives me chills",
                 "description": f"Best moments from {game}.", "tags": [game, "gaming", "cutscene"]}
     try:
-        import anthropic
-        msg = anthropic.Anthropic().messages.create(
-            model="claude-sonnet-5-5", max_tokens=500,
-            messages=[{"role": "user", "content": (frames or []) + [{"type": "text", "text":
+        return json.loads(re.search(r"\{.*\}", llm((frames or []) + [{"type": "text", "text":
                 f"Game: {game}\nCutscene transcript (may be empty): {transcript}\n"
                 "The images are frames from this clip; make the hook match what is on screen.\n\n"
                 "Write YouTube Shorts metadata. Reply with ONLY JSON: "
                 '{"hook": "<=8 word on-screen text that creates curiosity", '
                 f'"mood": one of {MOODS}, "title": "<=70 chars, no hashtags", '
                 '"description": "1-2 sentences", "tags": ["5-8 tags"]}. '
-                "Do not spoil the ending in the hook."}]}])
-        return json.loads(re.search(r"\{.*\}", msg.content[0].text, re.S).group(0))
+                "Do not spoil the ending in the hook."}]), re.S).group(0))
     except Exception:
         return fallback
 
