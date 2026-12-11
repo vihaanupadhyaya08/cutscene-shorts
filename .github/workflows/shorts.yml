@@ -23,7 +23,7 @@ concurrency: shorts-queue
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -61,7 +61,7 @@ jobs:
         run: |
           git config user.name "shorts-bot"
           git config user.email "shorts-bot@users.noreply.github.com"
-          if [ -f state.json ]; then git add state.json; fi
+          for f in state.json status.md; do [ -f "$f" ] && git add "$f"; done || true
           git diff --cached --quiet || { git commit -m "Update queue state"; git push; }
 
       - name: Keep rendered shorts
