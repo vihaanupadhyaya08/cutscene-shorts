@@ -354,6 +354,7 @@ def main():
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     ap.add_argument("--daily-at", default="15:00", help="publish time HH:MM (24h), one short per day")
     ap.add_argument("--timezone", default="Asia/Kolkata", help="e.g. America/New_York, Europe/London, Asia/Kolkata")
+    ap.add_argument("--credit", help="credit line appended to every description")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
     a = ap.parse_args()
@@ -379,6 +380,8 @@ def main():
                     print(f"Game: {game}")
                 frames = grab_frames(video, [s + (e - s) * f for f in (0.2, 0.5, 0.8)])
                 meta = make_metadata(game, transcript, frames)
+                if a.credit:
+                    meta["description"] += "\n\n" + a.credit
                 music = pick_music(a.music_dir, meta.get("mood", "epic"))
                 out = Path(a.out) / f"{Path(video).stem}_short{n}.mp4"
                 render(video, s, e, meta["hook"], game, music, out, a.font)
