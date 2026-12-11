@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-Works through queue.txt (one Drive or Creative-Commons YouTube link per line, optional "| Game Name").
-Each run: if fewer than 24h of scheduled Shorts remain, download the next link,
-generate + upload its Shorts (scheduled one per day), and record it in state.json.
+Works through queue.txt (one Drive / direct mp4 / Creative-Commons YouTube link per line,
+optional "| Game Name"). Up to POOL_SIZE links are analysed together, their best clips are
+mixed (round-robin, so consecutive days come from different videos), and PER_RUN Shorts are
+uploaded per run, one publish slot per day. Progress lives in state.json; status.md lists
+which videos are processed.
 """
 import datetime as dt, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
@@ -74,65 +76,159 @@ def download(url, dest):
     return sorted(str(p) for p in dest.rglob("*") if p.suffix.lower() in (".mp4", ".mkv", ".mov")), ""
 
 
+POOL_SIZE = int(os.environ.get("POOL_SIZE", "5"))     # videos analysed together
+PER_RUN = int(os.environ.get("PER_RUN", "6"))         # uploads per run (YouTube quota)
+COUNT = os.environ.get("COUNT", "auto")
+
+
+def gen(*args):
+    return subprocess.run([sys.executable, "shorts_generator.py", *args]).returncode
+
+
+def interleave(lists):
+    """Round-robin: best clip of every video first, then the second best, and so on."""
+    out, r = [], 0
+    while any(r < len(l) for l in lists):
+        out += [l[r] for l in lists if r < len(l)]
+        r += 1
+    return out
+
+
+def build_pool(state, todo):
+    items, per_item = [], []
+    for url, game in todo[:POOL_SIZE]:
+        print(f"Analysing: {url}")
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                videos, credit = download(url, Path(tmp))
+            except Refused as ex:
+                print(f"  Skipped: {ex}.")
+                state["skipped"][url] = str(ex)
+                state["done"].append(url)
+                continue
+            except Exception as ex:
+                print(f"  Download failed (will retry on a later run): {ex}")
+                continue
+            if not videos:
+                print("  No video found (Drive links must be shared as 'Anyone with the link').")
+                continue
+            an = Path(tempfile.gettempdir()) / "analysis.json"
+            gen(*videos, "--analyze-json", str(an), "--count", COUNT, *(["--game", game] if game else []))
+            data = json.loads(an.read_text()) if an.exists() else {}
+            an.unlink(missing_ok=True)
+        clips = [{"file": os.path.basename(v), "n": n, "s": s, "e": e, "score": sc}
+                 for v, d in data.items() for n, s, e, sc in d["clips"]]
+        game = game or next((d["game"] for d in data.values() if d["game"]), "")
+        if not clips:
+            print("  No good clips found in this video; skipping it.")
+            state["skipped"][url] = "no good clips found"
+            state["done"].append(url)
+            continue
+        clips.sort(key=lambda c: -c["score"])
+        per_item.append([dict(c, i=len(items)) for c in clips])
+        items.append({"url": url, "game": game, "credit": credit})
+    if not items:
+        return None
+    return {"items": items, "plan": interleave(per_item), "next": 0}
+
+
+def write_status(state):
+    pool = state.get("pool")
+    posted = {}
+    if pool:
+        for k, e in enumerate(pool["plan"]):
+            u = pool["items"][e["i"]]["url"]
+            tot, got = posted.get(u, (0, 0))
+            posted[u] = (tot + 1, got + (k < pool["next"]))
+    rows = ["| Video | Status |", "|---|---|"]
+    for url, game in read_queue():
+        if url in state["skipped"]:
+            st = f"Skipped ({state['skipped'][url]})"
+        elif url in state["done"]:
+            st = "Processed"
+        elif url in posted:
+            st = f"In progress: {posted[url][1]} of {posted[url][0]} Shorts uploaded"
+        else:
+            st = "Waiting"
+        rows.append(f"| {url} {('(' + game + ')') if game else ''} | {st} |")
+    text = "## Queue status\n\n" + "\n".join(rows) + "\n"
+    Path("status.md").write_text(text)
+    print("\n" + text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text)
+
+
 def main():
-    state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "busy_until": None}
-    state.setdefault("progress", {})
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    state.setdefault("done", [])
+    state.setdefault("busy_until", None)
+    state.setdefault("skipped", {})
+    state.setdefault("pool", None)
+    try:
+        return step(state)
+    finally:
+        STATE.write_text(json.dumps(state, indent=2))
+        write_status(state)
+
+
+def step(state):
     busy = dt.datetime.fromisoformat(state["busy_until"]) if state["busy_until"] else None
     if busy and busy - now > dt.timedelta(hours=24):
         print(f"Shorts already scheduled until {busy:%Y-%m-%d %H:%M} UTC. Nothing to do.")
         return 0
 
-    todo = [i for i in read_queue() if i[0] not in state["done"]]
-    if not todo:
-        print("Queue is empty. Add more Drive links to queue.txt.")
-        return 0
-    tmp_ctx = tempfile.TemporaryDirectory()
-    tmp = tmp_ctx.name
-    videos, credit, url, game = [], "", None, ""
-    for url, game in todo:
-        print(f"Processing: {url}")
-        try:
-            videos, credit = download(url, Path(tmp))
-        except Refused as ex:                      # skip links we are not allowed to use
-            print(f"  Skipped: {ex}.")
-            state["done"].append(url)
-            STATE.write_text(json.dumps(state, indent=2))
-            continue
-        except Exception as ex:
-            print(f"  Download failed: {ex}")
+    pool = state["pool"]
+    if not pool or pool["next"] >= len(pool["plan"]):
+        todo = [i for i in read_queue() if i[0] not in state["done"]]
+        if not todo:
+            print("Queue is empty. Add more links to queue.txt.")
+            return 0
+        pool = state["pool"] = build_pool(state, todo)
+        if not pool:
+            print("Nothing usable in the next videos; will try again on the next run.")
             return 1
-        break
-    if not videos:
-        print("No usable video found (Drive links must be shared as 'Anyone with the link').")
-        return 1
-    with tmp_ctx:
-        cmd = [sys.executable, "shorts_generator.py", *videos,
-               "--count", os.environ.get("COUNT", "auto"), "--per-run", os.environ.get("PER_RUN", "6"),
-               "--skip", str(state.setdefault("progress", {}).get(url, 0)), "--music-dir", "music", "--upload",
+        print(f"Pool ready: {len(pool['items'])} videos, {len(pool['plan'])} clips mixed together.")
+
+    batch = pool["plan"][pool["next"]:pool["next"] + PER_RUN]
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = {}
+        for i in sorted({e["i"] for e in batch}):
+            d = Path(tmp) / f"v{i}"
+            d.mkdir()
+            try:
+                videos, _ = download(pool["items"][i]["url"], d)
+            except Exception as ex:
+                print(f"Download failed (retry on the next run): {ex}")
+                return 1
+            paths[i] = {os.path.basename(v): v for v in videos}
+        jobs = []
+        for e in batch:
+            it, v = pool["items"][e["i"]], paths[e["i"]].get(e["file"])
+            if v:
+                jobs.append({"video": v, "n": e["n"], "s": e["s"], "e": e["e"], "score": e["score"],
+                             "game": it["game"], "credit": it["credit"],
+                             "tag": f"v{e['i']}_{Path(e['file']).stem}"})
+        jp = Path(tmp) / "jobs.json"
+        jp.write_text(json.dumps(jobs))
+        cmd = ["--jobs", str(jp), "--music-dir", "music", "--upload",
                "--daily-at", os.environ.get("PUBLISH_TIME", "15:00"),
                "--timezone", os.environ.get("TZNAME", "Asia/Kolkata"), "--report", str(REPORT)]
-        if game:
-            cmd += ["--game", game]
-        if credit:
-            cmd += ["--credit", credit]
         if busy and busy > now:
             cmd += ["--after", busy.isoformat()]   # continue right after the last scheduled Short
-        rc = subprocess.run(cmd).returncode
+        rc = gen(*cmd)
 
     report = json.loads(REPORT.read_text()) if REPORT.exists() else {}
-    if report.get("uploaded", 0) > 0:        # at least one Short is scheduled: this link is done
+    if report.get("uploaded", 0) > 0:
+        pool["next"] += len(batch)
         state["busy_until"] = report["last_slot_utc"]
-        if report.get("end", 0) < report.get("total", 0):     # more good clips left in this link
-            state["progress"][url] = report["end"]
-            print(f"Batch done: {report['end']} of {report['total']} clips. More follow on the next runs.")
-        else:
-            state["done"].append(url)
-            state["progress"].pop(url, None)
-            print("This link is finished.")
-        STATE.write_text(json.dumps(state, indent=2))
+        if pool["next"] >= len(pool["plan"]):
+            state["done"] += [it["url"] for it in pool["items"]]
+            state["pool"] = None
+            print("All videos in this pool are finished.")
         print(f"Shorts are scheduled until {state['busy_until']}.")
     else:
-        print("Nothing was uploaded; this link stays in the queue and will be retried.")
+        print("Nothing was uploaded; this batch will be retried on the next run.")
     return rc
 
 
