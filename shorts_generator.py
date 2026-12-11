@@ -305,6 +305,11 @@ def upload(yt, path, meta, privacy, publish_at=None):
 def first_slot(hhmm, tz, after=None):
     """Next HH:MM in the timezone that is >= 1 hour from now and later than `after`."""
     from zoneinfo import ZoneInfo
+    aliases = {"IST": "Asia/Kolkata", "EST": "America/New_York", "EDT": "America/New_York",
+               "CST": "America/Chicago", "CDT": "America/Chicago", "PST": "America/Los_Angeles",
+               "PDT": "America/Los_Angeles", "GMT": "UTC", "BST": "Europe/London",
+               "CET": "Europe/Paris", "JST": "Asia/Tokyo", "AEST": "Australia/Sydney"}
+    tz = aliases.get(tz.strip().upper(), tz.strip())
     h, m = map(int, hhmm.split(":"))
     now = dt.datetime.now(ZoneInfo(tz))
     slot = now.replace(hour=h, minute=m, second=0, microsecond=0)
@@ -348,7 +353,7 @@ def main():
     ap.add_argument("--upload", action="store_true")
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     ap.add_argument("--daily-at", default="15:00", help="publish time HH:MM (24h), one short per day")
-    ap.add_argument("--timezone", default="UTC", help="e.g. America/New_York, Europe/London, Asia/Kolkata")
+    ap.add_argument("--timezone", default="Asia/Kolkata", help="e.g. America/New_York, Europe/London, Asia/Kolkata")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
     a = ap.parse_args()
