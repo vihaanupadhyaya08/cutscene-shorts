@@ -19,6 +19,7 @@ import numpy as np
 from scenedetect import ContentDetector, detect
 
 MIN_LEN, MAX_LEN = 20, 58          # Shorts must stay under 60s
+MIN_SCORE = 0.25                   # skip the dullest windows (score is 0-1)
 MOODS = ["epic", "sad", "tense", "calm", "action", "mystery"]
 FONTS = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -88,6 +89,14 @@ def norm(x):
     return (x - x.min()) / (x.max() - x.min() + 1e-9)
 
 
+def auto_count(video, minutes_per_short=4, cap=40):
+    """One Short per ~4 minutes of footage (1h = 15, 2h = 30), at most `cap`."""
+    c = cv2.VideoCapture(str(video))
+    mins = c.get(cv2.CAP_PROP_FRAME_COUNT) / (c.get(cv2.CAP_PROP_FPS) or 30) / 60
+    c.release()
+    return max(1, min(cap, round(mins / minutes_per_short)))
+
+
 def pick_clips(video, count, tmp):
     scenes = get_scenes(video)
     wins = build_windows(scenes)
@@ -106,6 +115,8 @@ def pick_clips(video, count, tmp):
     chosen = []
     for idx in np.argsort(-score):
         s, e = wins[idx]
+        if score[idx] < MIN_SCORE and chosen:
+            break
         if all(e <= cs or s >= ce for cs, ce, _ in chosen):   # no overlap
             chosen.append((s, e, float(score[idx])))
         if len(chosen) == count:
@@ -346,7 +357,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("videos", nargs="+")
     ap.add_argument("--game", help="leave out to auto-detect from the video")
-    ap.add_argument("--count", type=int, default=3, help="shorts per video")
+    ap.add_argument("--count", default="auto", help='Shorts per video: a number, or "auto" (about 1 per 4 min)')
+    ap.add_argument("--per-run", type=int, default=6, help="max uploads per run (YouTube quota)")
+    ap.add_argument("--skip", type=int, default=0, help="clips already done in earlier runs")
     ap.add_argument("--music-dir", help="folder with mood subfolders: epic/ sad/ tense/ ...")
     ap.add_argument("--out", default="shorts_out")
     ap.add_argument("--font", default=next((f for f in FONTS if Path(f).exists()), FONTS[0]))
@@ -369,33 +382,44 @@ def main():
         import atexit   # runs even when we exit early (e.g. quota reached)
         atexit.register(lambda: Path(a.report).write_text(json.dumps(stats)))
 
+    # pass 1: analyse every video and rank its best clips (best first)
+    plan = []
     for video in a.videos:
         with tempfile.TemporaryDirectory() as tmp:
-            clips = pick_clips(video, a.count, tmp)
-            game = a.game
-            for n, (s, e, score) in enumerate(clips, 1):
-                transcript = transcribe(video, s, e, tmp)
-                if not game:
-                    game = detect_game(video, transcript)
-                    print(f"Game: {game}")
-                frames = grab_frames(video, [s + (e - s) * f for f in (0.2, 0.5, 0.8)])
-                meta = make_metadata(game, transcript, frames)
-                if a.credit:
-                    meta["description"] += "\n\n" + a.credit
-                music = pick_music(a.music_dir, meta.get("mood", "epic"))
-                out = Path(a.out) / f"{Path(video).stem}_short{n}.mp4"
-                render(video, s, e, meta["hook"], game, music, out, a.font)
-                print(f"[{n}] {out} ({s:.0f}-{e:.0f}s, score {score:.2f}) '{meta['hook']}'")
-                if yt:
-                    vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
-                    if vid:
-                        print(f"    uploaded, goes live {slot:%Y-%m-%d %H:%M %Z}: https://youtube.com/shorts/{vid}")
-                        stats["uploaded"] += 1
-                        stats["last_slot_utc"] = slot.astimezone(dt.timezone.utc).isoformat()
-                        slot += dt.timedelta(days=1)   # next short = next day, same time
-                    else:
-                        failed += 1
-                        stats["failed"] += 1
+            total = auto_count(video) if a.count == "auto" else int(a.count)
+            for n, (s, e, score) in enumerate(pick_clips(video, total, tmp), 1):
+                plan.append((video, n, s, e, score))
+    batch = plan[a.skip:a.skip + a.per_run]
+    stats["total"], stats["end"] = len(plan), a.skip + len(batch)
+    print(f"{len(plan)} good clips found; making {len(batch)} now (clips {a.skip + 1}-{stats['end']}).")
+
+    # pass 2: render and upload this batch
+    games = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for video, n, s, e, score in batch:
+            transcript = transcribe(video, s, e, tmp)
+            game = a.game or games.get(video)
+            if not game:
+                game = games[video] = detect_game(video, transcript)
+                print(f"Game: {game}")
+            frames = grab_frames(video, [s + (e - s) * f for f in (0.2, 0.5, 0.8)])
+            meta = make_metadata(game, transcript, frames)
+            if a.credit:
+                meta["description"] += "\n\n" + a.credit
+            music = pick_music(a.music_dir, meta.get("mood", "epic"))
+            out = Path(a.out) / f"{Path(video).stem}_short{n}.mp4"
+            render(video, s, e, meta["hook"], game, music, out, a.font)
+            print(f"[{n}] {out} ({s:.0f}-{e:.0f}s, score {score:.2f}) '{meta['hook']}'")
+            if yt:
+                vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
+                if vid:
+                    print(f"    uploaded, goes live {slot:%Y-%m-%d %H:%M %Z}: https://youtube.com/shorts/{vid}")
+                    stats["uploaded"] += 1
+                    stats["last_slot_utc"] = slot.astimezone(dt.timezone.utc).isoformat()
+                    slot += dt.timedelta(days=1)   # next short = next day, same time
+                else:
+                    failed += 1
+                    stats["failed"] += 1
     if failed:
         raise SystemExit(f"{failed} upload(s) failed after 3 attempts each")
 
