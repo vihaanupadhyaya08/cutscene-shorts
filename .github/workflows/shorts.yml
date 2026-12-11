@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       count:
-        description: Shorts per video (keep at 6 or fewer, YouTube quota)
-        default: "3"
+        description: 'Shorts per video: "auto" (about 1 per 4 min) or a number'
+        default: "auto"
       publish_time:
         description: Daily publish time, 24h HH:MM (15:00 = 3 PM)
         default: "15:00"
@@ -51,7 +51,7 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}   # optional, see notes
-          COUNT: ${{ inputs.count || '3' }}
+          COUNT: ${{ inputs.count || 'auto' }}
           PUBLISH_TIME: ${{ inputs.publish_time || '15:00' }}
           TZNAME: ${{ inputs.timezone || vars.TIMEZONE || 'Asia/Kolkata' }}
         run: python queue_runner.py
