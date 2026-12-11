@@ -156,14 +156,22 @@ def llm(content):
                                               "data": c["source"]["data"]}})
             else:
                 parts.append({"text": c["text"]})
-        model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-        req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            data=json.dumps({"contents": [{"parts": parts}]}).encode(),
-            headers={"Content-Type": "application/json",
-                     "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
+        # newest first; falls back to the older model if the newer one is unavailable on your plan
+        models = [os.environ["GEMINI_MODEL"]] if os.environ.get("GEMINI_MODEL") \
+            else ["gemini-3.5-flash", "gemini-2.5-flash"]
+        last = None
+        for model in models:
+            try:
+                req = urllib.request.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    data=json.dumps({"contents": [{"parts": parts}]}).encode(),
+                    headers={"Content-Type": "application/json",
+                             "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    return json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception as ex:
+                last = ex
+        raise last
     import anthropic
     msg = anthropic.Anthropic().messages.create(
         model="claude-sonnet-5-5", max_tokens=500,
