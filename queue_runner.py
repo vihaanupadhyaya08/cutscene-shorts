@@ -4,7 +4,7 @@ Works through queue.txt (one Drive link per line, optional "| Game Name").
 Each run: if fewer than 24h of scheduled Shorts remain, download the next link,
 generate + upload its Shorts (scheduled one per day), and record it in state.json.
 """
-import datetime as dt, json, os, subprocess, sys, tempfile
+import datetime as dt, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 QUEUE, STATE, REPORT = Path("queue.txt"), Path("state.json"), Path("report.json")
@@ -26,7 +26,11 @@ def download(url, dest):
     if "/folders/" in url:
         gdown.download_folder(url, output=str(dest), quiet=True)
     else:
-        gdown.download(url, str(dest / "input.mp4"), fuzzy=True, quiet=True)
+        m = re.search(r"/d/([\w-]+)", url) or re.search(r"[?&]id=([\w-]+)", url)
+        if m:
+            gdown.download(id=m.group(1), output=str(dest / "input.mp4"), quiet=True)
+        else:
+            gdown.download(url, str(dest / "input.mp4"), quiet=True)
     return sorted(str(p) for p in dest.rglob("*") if p.suffix.lower() in (".mp4", ".mkv", ".mov"))
 
 
