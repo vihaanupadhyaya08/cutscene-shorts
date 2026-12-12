@@ -213,7 +213,8 @@ def step(state):
         jp.write_text(json.dumps(jobs))
         cmd = ["--jobs", str(jp), "--music-dir", "music", "--upload",
                "--daily-at", os.environ.get("PUBLISH_TIME", "15:00"),
-               "--timezone", os.environ.get("TZNAME", "Asia/Kolkata"), "--report", str(REPORT)]
+               "--timezone", os.environ.get("TZNAME", "Asia/Kolkata"), "--report", str(REPORT),
+               "--layout", os.environ.get("LAYOUT", "square"), "--bg", os.environ.get("BG", "blur")]
         if busy and busy > now:
             cmd += ["--after", busy.isoformat()]   # continue right after the last scheduled Short
         rc = gen(*cmd)
