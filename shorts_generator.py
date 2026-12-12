@@ -288,6 +288,68 @@ def pick_music(music_dir, mood):
     return random.choice(pool) if pool else None
 
 
+CATALOG = "https://incompetech.com/music/royalty-free/pieces.json"        # Kevin MacLeod's public catalog
+MP3_DIR = "https://incompetech.com/music/royalty-free/mp3-royaltyfree/"  # (CC BY 4.0, credit required)
+MOOD_WORDS = {
+    "epic": ["epic", "heroic", "triumph", "inspir", "dramatic", "powerful", "orchestral", "adventure"],
+    "sad": ["sad", "melanchol", "somber", "sorrow", "emotional", "lonely", "tragic"],
+    "tense": ["tense", "suspense", "dark", "scary", "ominous", "horror", "anxious", "eerie", "menac"],
+    "calm": ["calm", "peace", "relax", "serene", "gentle", "soothing", "dreamy"],
+    "action": ["action", "aggress", "angry", "intense", "driving", "energetic", "fast", "chase"],
+    "mystery": ["myster", "sneaky", "noir", "spy", "curious", "strange", "investigat"],
+}
+
+
+def fetch_music(mood, cache_dir, used):
+    """Download a mood-matched track from incompetech.com (free, CC BY 4.0).
+    Returns (file path, credit line) or (None, "") if anything goes wrong."""
+    import urllib.parse, urllib.request
+    try:
+        cache = Path(cache_dir)
+        cache.mkdir(exist_ok=True)
+
+        def get(url, dest):
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                dest.write_bytes(r.read())
+
+        cat = cache / "catalog.json"
+        if not cat.exists():
+            get(CATALOG, cat)
+        data = json.loads(cat.read_text(encoding="utf-8"))
+        rows = data if isinstance(data, list) else next((v for v in data.values() if isinstance(v, list)), [])
+        words, scored = MOOD_WORDS.get(mood, MOOD_WORDS["epic"]), []
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("filename"):
+                continue
+            secs = 0
+            for part in str(r.get("length", "0")).split(":"):
+                secs = secs * 60 + int(float(part or 0))
+            if secs < 45:
+                continue
+            feel = str(r.get("feel", "")).lower()
+            other = " ".join(str(r.get(k, "")) for k in ("genre", "description", "title")).lower()
+            score = 3 * sum(w in feel for w in words) + sum(w in other for w in words)
+            if score:
+                scored.append((score, r))
+        scored.sort(key=lambda x: -x[0])
+        top = [r for _, r in scored[:15]]
+        fresh = [r for r in top if r["filename"] not in used] or top
+        if not fresh:
+            return None, ""
+        r = random.choice(fresh)
+        used.add(r["filename"])
+        f = cache / Path(r["filename"]).name
+        if not f.exists():
+            get(MP3_DIR + urllib.parse.quote(r["filename"]), f)
+        return f, (f'{r.get("title", f.stem)} Kevin MacLeod (incompetech.com) '
+                   "Licensed under Creative Commons: By Attribution 4.0 License "
+                   "http://creativecommons.org/licenses/by/4.0/")
+    except Exception as ex:
+        print(f"  (could not download music: {ex})")
+        return None, ""
+
+
 MOOD_CHORDS = {   # note frequencies (Hz), tremolo speed, tremolo depth
     "epic":    ([73.4, 146.8, 174.6, 220.0, 293.7], 0.25, 0.5),
     "sad":     ([110.0, 130.8, 164.8, 246.9], 0.2, 0.4),
@@ -510,6 +572,8 @@ def main():
     ap.add_argument("--layout", default="square", choices=["square", "fill", "fit"],
                     help="square: 1:1 window on the action; fill: 9:16 window; fit: whole frame")
     ap.add_argument("--bg", default="blur", choices=["blur", "black"], help="background around the video")
+    ap.add_argument("--no-music-download", action="store_true",
+                    help="never download tracks (use only music/ and the built-in synthesized pads)")
     ap.add_argument("--credit", help="credit line appended to every description")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
@@ -553,7 +617,7 @@ def main():
         stats["total"], stats["end"] = len(plan), a.skip + len(batch)
         print(f"{len(plan)} good clips found; making {len(batch)} now (clips {a.skip + 1}-{stats['end']}).")
 
-    games = {}
+    games, used_tracks = {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         for job in batch:
             video, n, s_, e_ = job["video"], job["n"], job["s"], job["e"]
@@ -568,8 +632,14 @@ def main():
             meta["description"] += "\n\n" + (f"#{tag} " if tag else "") + "#gaming #cutscene"
             if job.get("credit"):
                 meta["description"] += "\n\n" + job["credit"]
-            mood = meta.get("mood", "epic")
-            music = pick_music(a.music_dir, mood) or synth_music(mood, e_ - s_ + 1, Path(tmp) / f"music_{n}.wav")
+            mood, music_credit = meta.get("mood", "epic"), ""
+            music = pick_music(a.music_dir, mood)                       # 1. your own tracks
+            if not music and not a.no_music_download:                   # 2. free download (credited)
+                music, music_credit = fetch_music(mood, "music_cache", used_tracks)
+            if not music:                                               # 3. synthesized pad
+                music = synth_music(mood, e_ - s_ + 1, Path(tmp) / f"music_{n}.wav")
+            if music_credit:
+                meta["description"] += "\n\nMusic: " + music_credit
             out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
             render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg, tr["words"], meta.get("cta", ""))
             print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s) '{meta['hook']}'")
