@@ -125,16 +125,63 @@ def pick_clips(video, count, tmp):
 
 
 # ---------- text + metadata ----------
+_WHISPER = None
+
+
 def transcribe(video, start, end, tmp):
+    """Speech to text with word timings (seconds from the start of the clip)."""
+    global _WHISPER
     try:
+        import os
         from faster_whisper import WhisperModel
+        if _WHISPER is None:
+            _WHISPER = WhisperModel(os.environ.get("WHISPER_MODEL", "small"), compute_type="int8")
         clip = Path(tmp) / "t.wav"
         run(["ffmpeg", "-y", "-ss", str(start), "-t", str(end - start), "-i", str(video),
              "-vn", "-ac", "1", "-ar", "16000", str(clip)])
-        segs, _ = WhisperModel("base", compute_type="int8").transcribe(str(clip))
-        return " ".join(s.text for s in segs)[:2000]
-    except Exception:
-        return ""
+        segs, _ = _WHISPER.transcribe(str(clip), word_timestamps=True, vad_filter=True)
+        text, words = [], []
+        for sg in segs:
+            text.append(sg.text)
+            words += [(w.start, w.end, w.word.strip()) for w in (sg.words or []) if w.word.strip()]
+        return {"text": " ".join(text).strip()[:2000], "words": words}
+    except Exception as ex:
+        print(f"  (speech-to-text unavailable: {ex})")
+        return {"text": "", "words": []}
+
+
+def make_ass(words, margin_v, path):
+    """Word-by-word captions: 3 words at a time, the spoken word highlighted in yellow."""
+    chunks, cur = [], []
+    for w in words:
+        if cur and (len(cur) >= 3 or w[0] - cur[-1][1] > 0.6 or cur[-1][2][-1:] in ".?!"):
+            chunks.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        chunks.append(cur)
+
+    def ts(t):
+        t = max(0, t)
+        return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
+
+    lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "",
+             "[V4+ Styles]",
+             "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,"
+             "Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,"
+             "MarginL,MarginR,MarginV,Encoding",
+             f"Style: Cap,DejaVu Sans,74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,2,2,60,60,{margin_v},1",
+             "", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
+    for ci, ch in enumerate(chunks):
+        clean = [re.sub(r"[{}\\]", "", w[2]).upper() for w in ch]
+        for k, (ws, we, _) in enumerate(ch):
+            end = ch[k + 1][0] if k + 1 < len(ch) else we + 0.25
+            if ci + 1 < len(chunks):
+                end = min(end, chunks[ci + 1][0][0])
+            end = max(end, ws + 0.08)
+            txt = " ".join((r"{\c&H00FFFF&}" + x + r"{\c&HFFFFFF&}") if j == k else x for j, x in enumerate(clean))
+            lines.append(f"Dialogue: 0,{ts(ws)},{ts(end)},Cap,,0,0,0,,{txt}")
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
 
 
 def grab_frames(video, times):
@@ -214,18 +261,20 @@ def detect_game(video, transcript=""):
 
 
 def make_metadata(game, transcript, frames=None):
-    fallback = {"hook": f"This {game} cutscene hits different", "mood": "epic",
+    fallback = {"hook": f"Wait for it", "cta": "Follow for more", "mood": "epic",
                 "title": f"{game} cutscene that gives me chills",
                 "description": f"Best moments from {game}.", "tags": [game, "gaming", "cutscene"]}
     try:
         return json.loads(re.search(r"\{.*\}", llm((frames or []) + [{"type": "text", "text":
                 f"Game: {game}\nCutscene transcript (may be empty): {transcript}\n"
-                "The images are frames from this clip; make the hook match what is on screen.\n\n"
-                "Write YouTube Shorts metadata. Reply with ONLY JSON: "
-                '{"hook": "<=8 word on-screen text that creates curiosity", '
-                f'"mood": one of {MOODS}, "title": "<=70 chars, no hashtags", '
-                '"description": "1-2 sentences", "tags": ["5-8 tags"]}. '
-                "Do not spoil the ending in the hook."}]), re.S).group(0))
+                "The images are frames from this clip; make the text match what is on screen.\n\n"
+                "Write YouTube Shorts text that maximises viewer retention. Reply with ONLY JSON: "
+                '{"hook": "max 7 words, shown on screen at the start: a curiosity gap, bold claim or '
+                'question about what happens. Plain text, no emoji, no spoiling the ending", '
+                '"cta": "max 5 words shown at the end, e.g. Follow for part 2", '
+                f'"mood": one of {MOODS} (the music mood that fits the scene), '
+                '"title": "max 60 chars, specific and curiosity-driven, no hashtags", '
+                '"description": "1-2 sentences", "tags": ["5-8 tags"]}.'}]), re.S).group(0))
     except Exception:
         return fallback
 
@@ -237,6 +286,32 @@ def pick_music(music_dir, mood):
     pool = list((root / mood).glob("*.mp3")) + list((root / mood).glob("*.wav"))
     pool = pool or [p for p in root.rglob("*") if p.suffix.lower() in (".mp3", ".wav", ".m4a")]
     return random.choice(pool) if pool else None
+
+
+MOOD_CHORDS = {   # note frequencies (Hz), tremolo speed, tremolo depth
+    "epic":    ([73.4, 146.8, 174.6, 220.0, 293.7], 0.25, 0.5),
+    "sad":     ([110.0, 130.8, 164.8, 246.9], 0.2, 0.4),
+    "tense":   ([65.4, 92.5, 155.6, 233.1], 4.0, 0.6),
+    "calm":    ([130.8, 164.8, 196.0, 246.9], 0.15, 0.3),
+    "action":  ([82.4, 123.5, 164.8, 196.0], 2.0, 0.9),
+    "mystery": ([164.8, 207.7, 261.6, 82.4], 0.3, 0.5),
+}
+
+
+def synth_music(mood, dur, path):
+    """Free fallback when music/ has no tracks: a mood-matched synthesized pad."""
+    notes, rate, depth = MOOD_CHORDS.get(mood, MOOD_CHORDS["epic"])
+    cmd, labels = ["ffmpeg", "-y"], ""
+    for k, f in enumerate([x for n in notes for x in (n, n * 1.004)]):   # slightly detuned pairs
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={f}:duration={dur + 1}:sample_rate=44100"]
+        labels += f"[{k}:a]"
+    n = 2 * len(notes)
+    cmd += ["-filter_complex",
+            f"{labels}amix=inputs={n}:normalize=0,lowpass=f=1400,tremolo=f={rate}:d={depth},"
+            f"aecho=0.8:0.7:400|700:0.4|0.3,volume=1.4,alimiter=limit=0.8[a]",
+            "-map", "[a]", str(path)]
+    run(cmd)
+    return path
 
 
 # ---------- render ----------
@@ -286,7 +361,7 @@ def plan_crop(video, s, e, layout, samples=12):
     return content, (rx, ry, rw, rh)
 
 
-def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur"):
+def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur", words=None, cta=""):
     dur = end - start
     tmp = Path(tempfile.mkdtemp())
     hook_f, tag_f = tmp / "hook.txt", tmp / "tag.txt"
@@ -305,16 +380,27 @@ def render(video, start, end, hook, game, music, out, font, layout="square", bg=
               else f"{content},scale=1080:-2")
         base = f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
     hook_y = 140 if layout == "square" else 260
-    vf = (base + ";[base]"
-          f"drawtext=textfile='{esc(hook_f)}':fontsize=72:line_spacing=12:y={hook_y}:"
-          f"enable='between(t,0.3,5)':{style},"
-          f"drawtext=textfile='{esc(tag_f)}':fontsize=44:y=h-300:{style}[v]")
+    texts = (f"drawtext=textfile='{esc(hook_f)}':fontsize=72:line_spacing=12:y={hook_y}:"
+             f"enable='between(t,0.3,5)':{style},"
+             f"drawtext=textfile='{esc(tag_f)}':fontsize=40:y=h-110:{style}")
+    if cta:
+        cta_f = tmp / "cta.txt"
+        cta_f.write_text(textwrap.fill(cta.upper(), 18))
+        texts += (f",drawtext=textfile='{esc(cta_f)}':fontsize=64:line_spacing=12:y={hook_y}:"
+                  f"enable='gte(t,{max(0, dur - 2.5):.2f})':{style}")
+    if words:
+        ass = tmp / "cap.ass"
+        make_ass(words, {"square": 250, "fill": 420}.get(layout, 450), ass)
+        texts += f",ass='{esc(ass)}':fontsdir='{esc(Path(font).parent)}'"
+    vf = base + ";[base]" + texts + "[v]"
     cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(dur), "-i", str(video)]
     if music:
         cmd += ["-stream_loop", "-1", "-i", str(music)]
-        af = (f"[1:a]atrim=duration={dur},asetpts=PTS-STARTPTS,volume=0.22,"
-              f"afade=t=in:d=1,afade=t=out:st={dur - 1.5}:d=1.5[m];"
-              "[0:a][m]amix=inputs=2:duration=first:normalize=0[a]")
+        af = ("[0:a]asplit=2[o][sc];"                       # music ducks under the cutscene audio
+              f"[1:a]atrim=duration={dur},asetpts=PTS-STARTPTS,volume=0.35,"
+              f"afade=t=in:d=1,afade=t=out:st={dur - 1.5}:d=1.5[m0];"
+              "[m0][sc]sidechaincompress=threshold=0.04:ratio=4:attack=30:release=500[m];"
+              "[o][m]amix=inputs=2:duration=first:normalize=0[a]")
         cmd += ["-filter_complex", vf + ";" + af, "-map", "[v]", "-map", "[a]"]
     else:
         cmd += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
@@ -471,18 +557,21 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for job in batch:
             video, n, s_, e_ = job["video"], job["n"], job["s"], job["e"]
-            transcript = transcribe(video, s_, e_, tmp)
+            tr = transcribe(video, s_, e_, tmp)
             game = job.get("game") or games.get(video)
             if not game:
-                game = games[video] = detect_game(video, transcript)
+                game = games[video] = detect_game(video, tr["text"])
                 print(f"Game: {game}")
             frames = grab_frames(video, [s_ + (e_ - s_) * f for f in (0.2, 0.5, 0.8)])
-            meta = make_metadata(game, transcript, frames)
+            meta = make_metadata(game, tr["text"], frames)
+            tag = re.sub(r"\W", "", game)
+            meta["description"] += "\n\n" + (f"#{tag} " if tag else "") + "#gaming #cutscene"
             if job.get("credit"):
                 meta["description"] += "\n\n" + job["credit"]
-            music = pick_music(a.music_dir, meta.get("mood", "epic"))
+            mood = meta.get("mood", "epic")
+            music = pick_music(a.music_dir, mood) or synth_music(mood, e_ - s_ + 1, Path(tmp) / f"music_{n}.wav")
             out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
-            render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg)
+            render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg, tr["words"], meta.get("cta", ""))
             print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s) '{meta['hook']}'")
             if yt:
                 vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
