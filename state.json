@@ -1,6 +1,6 @@
 {
   "done": [],
-  "busy_until": null,
+  "busy_until": "2026-12-18T09:30:00+00:00",
   "skipped": {},
   "pool": {
     "items": [
@@ -196,6 +196,6 @@
         "i": 0
       }
     ],
-    "next": 0
+    "next": 6
   }
 }
