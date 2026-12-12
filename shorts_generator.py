@@ -240,21 +240,75 @@ def pick_music(music_dir, mood):
 
 
 # ---------- render ----------
-def render(video, start, end, hook, game, music, out, font):
+def plan_crop(video, s, e, layout, samples=12):
+    """Find where the action is (motion + faces) and drop black letterbox bars.
+    Returns (content box, region-of-interest box), both as (x, y, w, h) in source pixels."""
+    cap = cv2.VideoCapture(str(video))
+    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    face = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    BINS = 64
+    heat, rows = np.zeros(BINS), np.zeros(H)
+    for t in np.linspace(s, max(s, e - 0.6), samples):
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok1, f1 = cap.read()
+        cap.set(cv2.CAP_PROP_POS_MSEC, (t + 0.3) * 1000)
+        ok2, f2 = cap.read()
+        if not (ok1 and ok2):
+            continue
+        g1, g2 = cv2.cvtColor(f1, cv2.COLOR_BGR2GRAY), cv2.cvtColor(f2, cv2.COLOR_BGR2GRAY)
+        rows = np.maximum(rows, g1.mean(axis=1))
+        col = cv2.absdiff(g1, g2).astype(np.float32).sum(axis=0)
+        b = np.array([c.sum() for c in np.array_split(col, BINS)])
+        if b.sum() > 0:
+            heat += b / b.sum()                      # each sample gets one vote of motion
+        if not face.empty():
+            small = cv2.resize(g1, (W // 2, H // 2))
+            for x, _, w, _ in face.detectMultiScale(small, 1.2, 5, minSize=(30, 30)):
+                lo, hi = int(x / (W // 2) * BINS), int((x + w) / (W // 2) * BINS) + 1
+                heat[lo:hi] += 1.0 / (hi - lo)       # a face counts as one extra vote
+    cap.release()
+    ys = np.where(rows >= 12)[0]                     # rows that are not black bars
+    y0, y1 = (int(ys[0]), int(ys[-1]) + 1) if len(ys) and ys[-1] - ys[0] > H * 0.4 else (0, H)
+    cy, ch, cw = y0 // 2 * 2, (y1 - y0) // 2 * 2, W // 2 * 2
+    content = (0, cy, cw, ch)
+    if layout == "fit":
+        return content, None
+    if layout == "square":
+        rw = rh = min(cw, ch)
+    else:                                            # fill: 9:16 window
+        rw = min(cw, int(ch * 9 / 16)) // 2 * 2
+        rh = min(ch, int(rw * 16 / 9)) // 2 * 2
+    ry = cy + (ch - rh) // 2
+    heat = heat + 0.02 * np.exp(-((np.arange(BINS) - BINS / 2) / (BINS / 4)) ** 2)   # slight centre bias
+    L = max(1, round(rw / cw * BINS))
+    start = int(np.argmax(np.convolve(heat, np.ones(L), "valid")))
+    rx = max(0, min(cw - rw, int((start + L / 2) / BINS * cw - rw / 2))) // 2 * 2
+    return content, (rx, ry, rw, rh)
+
+
+def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur"):
     dur = end - start
     tmp = Path(tempfile.mkdtemp())
     hook_f, tag_f = tmp / "hook.txt", tmp / "tag.txt"
     hook_f.write_text(textwrap.fill(hook.upper(), 18))
     tag_f.write_text(game)
     style = f"fontfile='{esc(font)}':fontcolor=white:borderw=5:bordercolor=black:x=(w-text_w)/2"
-    vf = (
-        "[0:v]split[a][b];"
-        "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];"
-        "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-        f"drawtext=textfile='{esc(hook_f)}':fontsize=72:line_spacing=12:y=260:"
-        f"enable='between(t,0.3,5)':{style},"
-        f"drawtext=textfile='{esc(tag_f)}':fontsize=44:y=h-300:{style}[v]"
-    )
+    (cx, cy, cw, ch), roi = plan_crop(video, start, end, layout)
+    content = f"crop={cw}:{ch}:{cx}:{cy}"
+    back = ("color=c=black:s=1080x1920:r=30[bg]" if bg == "black" else
+            f"[0:v]{content},scale=1080:1920:force_original_aspect_ratio=increase,"
+            "crop=1080:1920,boxblur=30:5[bg]")
+    if layout == "fill":
+        base = f"[0:v]crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1920[base]"
+    else:
+        fg = (f"crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1080" if layout == "square"
+              else f"{content},scale=1080:-2")
+        base = f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
+    hook_y = 140 if layout == "square" else 260
+    vf = (base + ";[base]"
+          f"drawtext=textfile='{esc(hook_f)}':fontsize=72:line_spacing=12:y={hook_y}:"
+          f"enable='between(t,0.3,5)':{style},"
+          f"drawtext=textfile='{esc(tag_f)}':fontsize=44:y=h-300:{style}[v]")
     cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(dur), "-i", str(video)]
     if music:
         cmd += ["-stream_loop", "-1", "-i", str(music)]
@@ -367,6 +421,9 @@ def main():
     ap.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     ap.add_argument("--daily-at", default="15:00", help="publish time HH:MM (24h), one short per day")
     ap.add_argument("--timezone", default="Asia/Kolkata", help="e.g. America/New_York, Europe/London, Asia/Kolkata")
+    ap.add_argument("--layout", default="square", choices=["square", "fill", "fit"],
+                    help="square: 1:1 window on the action; fill: 9:16 window; fit: whole frame")
+    ap.add_argument("--bg", default="blur", choices=["blur", "black"], help="background around the video")
     ap.add_argument("--credit", help="credit line appended to every description")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
@@ -425,7 +482,7 @@ def main():
                 meta["description"] += "\n\n" + job["credit"]
             music = pick_music(a.music_dir, meta.get("mood", "epic"))
             out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
-            render(video, s_, e_, meta["hook"], game, music, out, a.font)
+            render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg)
             print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s) '{meta['hook']}'")
             if yt:
                 vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
