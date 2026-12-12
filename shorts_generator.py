@@ -382,7 +382,11 @@ def plan_crop(video, s, e, layout, samples=12):
     Returns (content box, region-of-interest box), both as (x, y, w, h) in source pixels."""
     cap = cv2.VideoCapture(str(video))
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    face = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    try:                                             # face detection is a bonus; skip it if unavailable
+        face = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        face = None if face.empty() else face
+    except Exception:
+        face = None
     BINS = 64
     heat, rows = np.zeros(BINS), np.zeros(H)
     for t in np.linspace(s, max(s, e - 0.6), samples):
@@ -398,7 +402,7 @@ def plan_crop(video, s, e, layout, samples=12):
         b = np.array([c.sum() for c in np.array_split(col, BINS)])
         if b.sum() > 0:
             heat += b / b.sum()                      # each sample gets one vote of motion
-        if not face.empty():
+        if face is not None:
             small = cv2.resize(g1, (W // 2, H // 2))
             for x, _, w, _ in face.detectMultiScale(small, 1.2, 5, minSize=(30, 30)):
                 lo, hi = int(x / (W // 2) * BINS), int((x + w) / (W // 2) * BINS) + 1
