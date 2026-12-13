@@ -108,10 +108,13 @@ def pick_clips(video, count, tmp):
         a, b = int(s), int(e)
         r, m = rms[a:b], mot[a:b]
         cuts = sum(1 for cs, _ in scenes if s <= cs < e) / (e - s)
+        r3, m3 = rms[a:a + 3], mot[a:a + 3]        # the first 3 seconds decide if people swipe away
         feats.append([m.mean() if len(m) else 0, r.mean() if len(r) else 0,
-                      r.std() if len(r) else 0, cuts])
+                      r.std() if len(r) else 0, cuts,
+                      m3.mean() if len(m3) else 0, r3.mean() if len(r3) else 0])
     f = np.array(feats)
-    score = 0.35 * norm(f[:, 0]) + 0.35 * norm(f[:, 1]) + 0.15 * norm(f[:, 2]) + 0.15 * norm(f[:, 3])
+    score = (0.28 * norm(f[:, 0]) + 0.28 * norm(f[:, 1]) + 0.10 * norm(f[:, 2]) + 0.10 * norm(f[:, 3])
+             + 0.12 * norm(f[:, 4]) + 0.12 * norm(f[:, 5]))
     chosen = []
     for idx in np.argsort(-score):
         s, e = wins[idx]
@@ -151,10 +154,11 @@ def transcribe(video, start, end, tmp):
 
 
 def make_ass(words, margin_v, path):
-    """Word-by-word captions: 3 words at a time, the spoken word highlighted in yellow."""
+    """Pop-in captions: 2-3 words at a time, the spoken word highlighted, colours rotate per phrase."""
     chunks, cur = [], []
     for w in words:
-        if cur and (len(cur) >= 3 or w[0] - cur[-1][1] > 0.6 or cur[-1][2][-1:] in ".?!"):
+        chars = sum(len(x[2]) for x in cur) + len(w[2])
+        if cur and (len(cur) >= 3 or chars > 16 or w[0] - cur[-1][1] > 0.6 or cur[-1][2][-1:] in ".?!"):
             chunks.append(cur)
             cur = []
         cur.append(w)
@@ -165,21 +169,25 @@ def make_ass(words, margin_v, path):
         t = max(0, t)
         return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
 
-    lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "",
+    palette = [r"{\c&H00FFFF&}", r"{\c&H00FF00&}", r"{\c&H0080FF&}"]   # yellow, green, orange
+    white = r"{\c&HFFFFFF&}"
+    lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 0", "",
              "[V4+ Styles]",
              "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,"
              "Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,"
              "MarginL,MarginR,MarginV,Encoding",
-             f"Style: Cap,DejaVu Sans,74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,2,2,60,60,{margin_v},1",
+             f"Style: Cap,DejaVu Sans,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,1,0,0,0,100,100,0,0,1,9,4,2,50,50,{margin_v},1",
              "", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
     for ci, ch in enumerate(chunks):
         clean = [re.sub(r"[{}\\]", "", w[2]).upper() for w in ch]
+        hi = palette[ci % len(palette)]
         for k, (ws, we, _) in enumerate(ch):
             end = ch[k + 1][0] if k + 1 < len(ch) else we + 0.25
             if ci + 1 < len(chunks):
                 end = min(end, chunks[ci + 1][0][0])
             end = max(end, ws + 0.08)
-            txt = " ".join((r"{\c&H00FFFF&}" + x + r"{\c&HFFFFFF&}") if j == k else x for j, x in enumerate(clean))
+            pop = r"{\fscx80\fscy80\t(0,100,\fscx100\fscy100)}" if k == 0 else ""   # pop-in once per phrase
+            txt = pop + " ".join((hi + x + white) if j == k else x for j, x in enumerate(clean))
             lines.append(f"Dialogue: 0,{ts(ws)},{ts(end)},Cap,,0,0,0,,{txt}")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
 
@@ -261,20 +269,29 @@ def detect_game(video, transcript=""):
 
 
 def make_metadata(game, transcript, frames=None):
-    fallback = {"hook": f"Wait for it", "cta": "Follow for more", "mood": "epic",
+    fallback = {"hook": "Wait for it", "beats": [], "cta": "Would you do it?", "mood": "epic",
                 "title": f"{game} cutscene that gives me chills",
                 "description": f"Best moments from {game}.", "tags": [game, "gaming", "cutscene"]}
     try:
         return json.loads(re.search(r"\{.*\}", llm((frames or []) + [{"type": "text", "text":
                 f"Game: {game}\nCutscene transcript (may be empty): {transcript}\n"
-                "The images are frames from this clip; make the text match what is on screen.\n\n"
-                "Write YouTube Shorts text that maximises viewer retention. Reply with ONLY JSON: "
-                '{"hook": "max 7 words, shown on screen at the start: a curiosity gap, bold claim or '
-                'question about what happens. Plain text, no emoji, no spoiling the ending", '
-                '"cta": "max 5 words shown at the end, e.g. Follow for part 2", '
-                f'"mood": one of {MOODS} (the music mood that fits the scene), '
-                '"title": "max 60 chars, specific and curiosity-driven, no hashtags", '
-                '"description": "1-2 sentences", "tags": ["5-8 tags"]}.'}]), re.S).group(0))
+                "The images are frames from this clip. Use concrete details you can see or hear "
+                "(who, what, the stakes); never write generic text like 'this scene is crazy'.\n\n"
+                "You write YouTube Shorts text built for maximum retention. First think of 5 different "
+                "hook options, each using a different proven pattern: curiosity gap ('He had no idea what "
+                "was behind that door'), a bold claim ('The most heartbreaking betrayal in gaming'), a direct "
+                "question ('Would you have pulled the trigger?'), a POV ('POV: your best friend is the "
+                "traitor'), or high stakes ('One choice. Everything lost.'). Pick the single strongest one. "
+                "Reply with ONLY JSON: "
+                '{"hook": "the winner: 3 to 7 words, plain text, no emoji, hits in the first second, '
+                'creates an open loop the viewer must watch to close, never reveals the ending", '
+                '"beats": [{"at": 0.35, "text": "2-4 words, re-hooks mid-video, e.g. IT GETS WORSE"}, '
+                '{"at": 0.7, "text": "2-4 words, e.g. WAIT FOR THE END"}], '
+                '"cta": "max 6 words shown at the very end: a comment-bait question or a teaser for part 2", '
+                f'"mood": one of {MOODS} (music that fits the scene), '
+                '"title": "max 60 chars, specific, curiosity-driven, no hashtags", '
+                '"description": "1-2 sentences ending with a question to spark comments", '
+                '"tags": ["5-8 tags"]}.'}]), re.S).group(0))
     except Exception:
         return fallback
 
@@ -427,7 +444,7 @@ def plan_crop(video, s, e, layout, samples=12):
     return content, (rx, ry, rw, rh)
 
 
-def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur", words=None, cta=""):
+def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur", words=None, cta="", beats=None):
     dur = end - start
     tmp = Path(tempfile.mkdtemp())
     hook_f, tag_f = tmp / "hook.txt", tmp / "tag.txt"
@@ -446,19 +463,33 @@ def render(video, start, end, hook, game, music, out, font, layout="square", bg=
               else f"{content},scale=1080:-2")
         base = f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
     hook_y = 140 if layout == "square" else 260
-    texts = (f"drawtext=textfile='{esc(hook_f)}':fontsize=72:line_spacing=12:y={hook_y}:"
-             f"enable='between(t,0.3,5)':{style},"
+    box = "box=1:boxcolor=black@0.6:boxborderw=22"
+    pop = "0xFFE600"
+    big = f"fontfile='{esc(font)}':fontcolor={pop}:borderw=4:bordercolor=black:x=(w-text_w)/2:{box}"
+    texts = (f"drawtext=textfile='{esc(hook_f)}':fontsize=76:line_spacing=14:y={hook_y}:"
+             f"alpha='if(lt(t,0.2),t/0.2,1)':enable='between(t,0,3.8)':{big},"
              f"drawtext=textfile='{esc(tag_f)}':fontsize=40:y=h-110:{style}")
+    for n_, bt in enumerate(beats or []):                     # mid-video re-hooks
+        try:
+            at = max(4.0, min(dur - 4.5, float(bt["at"]) * dur))
+            bf = tmp / f"beat{n_}.txt"
+            bf.write_text(textwrap.fill(str(bt["text"]).upper(), 16))
+            texts += (f",drawtext=textfile='{esc(bf)}':fontsize=70:line_spacing=12:y={hook_y}:"
+                      f"enable='between(t,{at:.2f},{at + 2.2:.2f})':{big}")
+        except Exception:
+            pass
     if cta:
         cta_f = tmp / "cta.txt"
         cta_f.write_text(textwrap.fill(cta.upper(), 18))
         texts += (f",drawtext=textfile='{esc(cta_f)}':fontsize=64:line_spacing=12:y={hook_y}:"
-                  f"enable='gte(t,{max(0, dur - 2.5):.2f})':{style}")
+                  f"enable='gte(t,{max(0, dur - 2.5):.2f})':{big}")
     if words:
         ass = tmp / "cap.ass"
-        make_ass(words, {"square": 250, "fill": 420}.get(layout, 450), ass)
+        make_ass(words, {"square": 215, "fill": 420}.get(layout, 450), ass)
         texts += f",ass='{esc(ass)}':fontsdir='{esc(Path(font).parent)}'"
-    vf = base + ";[base]" + texts + "[v]"
+    bar = (f"color=c=0xFFE600:s=1080x14:r=30[bar];[base][bar]overlay=x='-w+w*t/{dur:.2f}':"
+           "y=H-h-40:shortest=1[b2];[b2]")                   # progress bar keeps people watching
+    vf = base + ";" + bar + texts + "[v]"
     cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(dur), "-i", str(video)]
     if music:
         cmd += ["-stream_loop", "-1", "-i", str(music)]
@@ -645,7 +676,7 @@ def main():
             if music_credit:
                 meta["description"] += "\n\nMusic: " + music_credit
             out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
-            render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg, tr["words"], meta.get("cta", ""))
+            render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg, tr["words"], meta.get("cta", ""), meta.get("beats"))
             print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s) '{meta['hook']}'")
             if yt:
                 vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
