@@ -38,7 +38,10 @@ def esc(p):  # escape a path for ffmpeg filter args
 
 # ---------- analysis ----------
 def get_scenes(video):
-    scenes = detect(str(video), ContentDetector(threshold=27))
+    try:      # start_in_scene: a video with no cuts at all still counts as one scene
+        scenes = detect(str(video), ContentDetector(threshold=27), start_in_scene=True)
+    except TypeError:
+        scenes = detect(str(video), ContentDetector(threshold=27))
     return [(s.get_seconds(), e.get_seconds()) for s, e in scenes]
 
 
@@ -70,13 +73,26 @@ def motion_per_sec(video):
     return np.array([np.mean(buckets.get(s, [0])) for s in range(n)])
 
 
-def build_windows(scenes):
+def split_long(scenes, size=45):
+    """Cut very long single takes into ~45s pieces so every part of them can be picked."""
+    out = []
+    for s, e in scenes:
+        if e - s <= MAX_LEN:
+            out.append((s, e))
+            continue
+        n = max(2, round((e - s) / size))
+        step = (e - s) / n
+        out += [(s + k * step, s + (k + 1) * step) for k in range(n)]
+    return out
+
+
+def build_windows(scenes, min_len=MIN_LEN):
     wins = []
     for i, (s, _) in enumerate(scenes):
         e, j = s, i
-        while j < len(scenes) and e - s < MIN_LEN:
+        while j < len(scenes) and e - s < min_len:
             e = scenes[j][1]; j += 1
-        if e - s < MIN_LEN:
+        if e - s < min_len:
             break
         while j < len(scenes) and scenes[j][1] - s <= MAX_LEN:
             e = scenes[j][1]; j += 1
@@ -99,7 +115,17 @@ def auto_count(video, minutes_per_short=4, cap=40):
 
 def pick_clips(video, count, tmp):
     scenes = get_scenes(video)
-    wins = build_windows(scenes)
+    segs = split_long(scenes)
+    wins = []
+    for min_len in (MIN_LEN, 15, 10, 7, 5):      # short footage: accept shorter Shorts instead of none
+        wins = build_windows(segs, min_len)
+        if wins:
+            break
+    if not wins:                                 # tiny video: use all of it
+        c = cv2.VideoCapture(str(video))
+        total = c.get(cv2.CAP_PROP_FRAME_COUNT) / (c.get(cv2.CAP_PROP_FPS) or 30)
+        c.release()
+        wins = [(0.0, min(total, MAX_LEN))] if total >= 3 else []
     if not wins:
         return []
     rms, mot = audio_rms_per_sec(video, tmp), motion_per_sec(video)
@@ -118,7 +144,7 @@ def pick_clips(video, count, tmp):
     chosen = []
     for idx in np.argsort(-score):
         s, e = wins[idx]
-        if score[idx] < MIN_SCORE and chosen:
+        if len(wins) >= 8 and score[idx] < MIN_SCORE and chosen:
             break
         if all(e <= cs or s >= ce for cs, ce, _ in chosen):   # no overlap
             chosen.append((s, e, float(score[idx])))
@@ -131,23 +157,29 @@ def pick_clips(video, count, tmp):
 _WHISPER = None
 
 
-def transcribe(video, start, end, tmp):
-    """Speech to text with word timings (seconds from the start of the clip)."""
+def words_from_audio(wav):
+    """Whisper speech-to-text with word timings (seconds from the start of the audio)."""
     global _WHISPER
+    import os
+    from faster_whisper import WhisperModel
+    if _WHISPER is None:
+        _WHISPER = WhisperModel(os.environ.get("WHISPER_MODEL", "small"), compute_type="int8")
+    segs, _ = _WHISPER.transcribe(str(wav), word_timestamps=True, vad_filter=True)
+    text, words = [], []
+    for sg in segs:
+        text.append(sg.text)
+        words += [(w.start, w.end, w.word.strip()) for w in (sg.words or []) if w.word.strip()]
+    return " ".join(text).strip()[:2000], words
+
+
+def transcribe(video, start, end, tmp):
+    """Speech to text for one clip."""
     try:
-        import os
-        from faster_whisper import WhisperModel
-        if _WHISPER is None:
-            _WHISPER = WhisperModel(os.environ.get("WHISPER_MODEL", "small"), compute_type="int8")
         clip = Path(tmp) / "t.wav"
         run(["ffmpeg", "-y", "-ss", str(start), "-t", str(end - start), "-i", str(video),
              "-vn", "-ac", "1", "-ar", "16000", str(clip)])
-        segs, _ = _WHISPER.transcribe(str(clip), word_timestamps=True, vad_filter=True)
-        text, words = [], []
-        for sg in segs:
-            text.append(sg.text)
-            words += [(w.start, w.end, w.word.strip()) for w in (sg.words or []) if w.word.strip()]
-        return {"text": " ".join(text).strip()[:2000], "words": words}
+        text, words = words_from_audio(clip)
+        return {"text": text, "words": words}
     except Exception as ex:
         print(f"  (speech-to-text unavailable: {ex})")
         return {"text": "", "words": []}
@@ -444,28 +476,29 @@ def plan_crop(video, s, e, layout, samples=12):
     return content, (rx, ry, rw, rh)
 
 
-def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur", words=None, cta="", beats=None):
-    dur = end - start
-    tmp = Path(tempfile.mkdtemp())
-    hook_f, tag_f = tmp / "hook.txt", tmp / "tag.txt"
-    hook_f.write_text(textwrap.fill(hook.upper(), 18))
-    tag_f.write_text(game)
-    style = f"fontfile='{esc(font)}':fontcolor=white:borderw=5:bordercolor=black:x=(w-text_w)/2"
-    (cx, cy, cw, ch), roi = plan_crop(video, start, end, layout)
+def build_base(layout, bg, cb, roi):
+    """Filter chain that turns the source into the 1080x1920 picture, labelled [base]."""
+    cx, cy, cw, ch = cb
     content = f"crop={cw}:{ch}:{cx}:{cy}"
     back = ("color=c=black:s=1080x1920:r=30[bg]" if bg == "black" else
             f"[0:v]{content},scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,boxblur=30:5[bg]")
     if layout == "fill":
-        base = f"[0:v]crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1920[base]"
-    else:
-        fg = (f"crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1080" if layout == "square"
-              else f"{content},scale=1080:-2")
-        base = f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
+        return f"[0:v]crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1920[base]"
+    fg = (f"crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1080" if layout == "square"
+          else f"{content},scale=1080:-2")
+    return f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
+
+
+def text_stage(tmp, dur, hook, game, layout, font, words, cta, beats):
+    """Filter chain that runs on [base]: progress bar, hook, mid-video text, ending text, captions -> [v]."""
+    hook_f, tag_f = tmp / "hook.txt", tmp / "tag.txt"
+    hook_f.write_text(textwrap.fill(hook.upper(), 18))
+    tag_f.write_text(game)
+    style = f"fontfile='{esc(font)}':fontcolor=white:borderw=5:bordercolor=black:x=(w-text_w)/2"
     hook_y = 140 if layout == "square" else 260
     box = "box=1:boxcolor=black@0.6:boxborderw=22"
-    pop = "0xFFE600"
-    big = f"fontfile='{esc(font)}':fontcolor={pop}:borderw=4:bordercolor=black:x=(w-text_w)/2:{box}"
+    big = f"fontfile='{esc(font)}':fontcolor=0xFFE600:borderw=4:bordercolor=black:x=(w-text_w)/2:{box}"
     texts = (f"drawtext=textfile='{esc(hook_f)}':fontsize=76:line_spacing=14:y={hook_y}:"
              f"alpha='if(lt(t,0.2),t/0.2,1)':enable='between(t,0,3.8)':{big},"
              f"drawtext=textfile='{esc(tag_f)}':fontsize=40:y=h-110:{style}")
@@ -489,7 +522,15 @@ def render(video, start, end, hook, game, music, out, font, layout="square", bg=
         texts += f",ass='{esc(ass)}':fontsdir='{esc(Path(font).parent)}'"
     bar = (f"color=c=0xFFE600:s=1080x14:r=30[bar];[base][bar]overlay=x='-w+w*t/{dur:.2f}':"
            "y=H-h-40:shortest=1[b2];[b2]")                   # progress bar keeps people watching
-    vf = base + ";" + bar + texts + "[v]"
+    return bar + texts + "[v]"
+
+
+def render(video, start, end, hook, game, music, out, font, layout="square", bg="blur",
+           words=None, cta="", beats=None):
+    dur = end - start
+    tmp = Path(tempfile.mkdtemp())
+    cb, roi = plan_crop(video, start, end, layout)
+    vf = build_base(layout, bg, cb, roi) + ";" + text_stage(tmp, dur, hook, game, layout, font, words, cta, beats)
     cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(dur), "-i", str(video)]
     if music:
         cmd += ["-stream_loop", "-1", "-i", str(music)]
@@ -503,6 +544,43 @@ def render(video, start, end, hook, game, music, out, font, layout="square", bg=
         cmd += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
     cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-t", str(dur), str(out)]
+    run(cmd)
+
+
+def render_segment(video, s, e, out, layout, bg):
+    """One silent 1080x1920 piece of footage, framed like a normal Short (used for lore videos)."""
+    cb, roi = plan_crop(video, s, e, layout, samples=6)
+    run(["ffmpeg", "-y", "-ss", str(s), "-t", str(e - s), "-i", str(video), "-filter_complex",
+         build_base(layout, bg, cb, roi) + ";[base]fps=30,format=yuv420p[v]", "-map", "[v]", "-an",
+         "-c:v", "libx264", "-preset", "fast", "-crf", "20", str(out)])
+
+
+def render_lore(segments, narration, dur, words, hook, game, music, out, font, layout, bg):
+    """Footage pieces + a spoken narration + captions + quiet music -> one Short."""
+    tmp = Path(tempfile.mkdtemp())
+    parts = []
+    for k, (video, s, e) in enumerate(segments):
+        p = tmp / f"seg{k}.mp4"
+        render_segment(video, s, e, p, layout, bg)
+        parts.append(p)
+    lst, joined = tmp / "list.txt", tmp / "joined.mp4"
+    lst.write_text("".join(f"file '{p}'\n" for p in parts))
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined)])
+    total = dur + 0.6
+    vf = "[0:v]null[base];" + text_stage(tmp, total, hook, game, layout, font, words, "", None)
+    cmd = ["ffmpeg", "-y", "-i", str(joined), "-i", str(narration)]
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", str(music)]
+        af = (f"[1:a]apad,atrim=duration={total:.2f},asplit=2[n][sc];"   # music ducks under the voice
+              f"[2:a]atrim=duration={total:.2f},asetpts=PTS-STARTPTS,volume=0.30,"
+              f"afade=t=in:d=1,afade=t=out:st={max(0, total - 1.5):.2f}:d=1.5[m0];"
+              "[m0][sc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[m];"
+              "[n][m]amix=inputs=2:duration=first:normalize=0[a]")
+    else:
+        af = f"[1:a]apad,atrim=duration={total:.2f}[a]"
+    cmd += ["-filter_complex", vf + ";" + af, "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.2f}", str(out)]
     run(cmd)
 
 
@@ -590,6 +668,162 @@ def upload_with_retry(yt, path, meta, privacy, publish_at, tries=3):
 
 
 # ---------- main ----------
+# ---------- "Did you know?" lore videos ----------
+def media_duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                        str(path)], capture_output=True, text=True)
+    return float(r.stdout.strip())
+
+
+def make_lore_script(game, frames):
+    """AI writes a narrated 'Did you know?' script. Returns None unless it is sure of its facts."""
+    try:
+        d = json.loads(re.search(r"\{.*\}", llm((frames or []) + [{"type": "text", "text":
+            f"Game: {game}. The images are frames from a cutscene of this game.\n\n"
+            "Write the narration for a YouTube Short called 'Did you know?' about this game's lore, "
+            "a hidden detail or an easter egg. ACCURACY COMES FIRST: use only facts you are certain are "
+            "true and widely documented (official lore, developer interviews, well-known easter eggs). "
+            f"If you are not sure this is really {game}, or you are not certain of enough facts, set "
+            '"script" to an empty string. Avoid spoiling major story twists. Rules for the script: '
+            "55 to 85 words (about 25 to 35 seconds spoken). The first sentence is a punchy hook that "
+            "starts with 'Did you know' or a bold question. Then 2 or 3 facts, one sentence each, each "
+            "more surprising than the last. The last sentence is a question that invites comments. "
+            "Plain spoken English: no emoji, no hashtags, no stage directions, no lists. Reply with ONLY JSON: "
+            '{"hook": "max 6 words, shown as on-screen title", "script": "the narration", '
+            f'"mood": one of {MOODS}, "title": "max 60 chars, curiosity-driven, no hashtags", '
+            '"description": "1-2 sentences", "tags": ["5-8 tags"]}'}]), re.S).group(0))
+        return d if len(str(d.get("script", "")).split()) >= 25 else None
+    except Exception as ex:
+        print(f"  (could not write a lore script: {ex})")
+        return None
+
+
+def tts(text, out_wav, tmp):
+    """Text to speech: edge-tts (free, natural voices), then espeak-ng (robotic, offline) as a backup."""
+    import os
+    voice = os.environ.get("TTS_VOICE", "en-US-GuyNeural")
+    try:
+        import asyncio
+        import edge_tts
+        mp3 = Path(tmp) / "narration.mp3"
+        asyncio.run(edge_tts.Communicate(text, voice, rate="+6%").save(str(mp3)))
+        run(["ffmpeg", "-y", "-i", str(mp3), "-ar", "44100", "-ac", "2", str(out_wav)])
+        return True
+    except Exception as ex:
+        print(f"  (edge-tts failed: {ex}; trying espeak-ng)")
+    try:
+        run(["espeak-ng", "-v", "en-us+m3", "-s", "160", "-w", str(out_wav), text])
+        return True
+    except Exception as ex:
+        print(f"  (no text-to-speech available: {ex})")
+        return False
+
+
+def even_words(text, dur):
+    """Backup caption timing: spread the words over the narration by length."""
+    ws = text.split()
+    total = sum(len(w) + 1 for w in ws)
+    t, out = 0.0, []
+    for w in ws:
+        d = dur * (len(w) + 1) / total
+        out.append((t, t + d, w))
+        t += d
+    return out
+
+
+def choose_music(a, mood, dur, tmp, tag, used):
+    """Your own tracks -> free download (credited) -> synthesized pad."""
+    music, credit = pick_music(a.music_dir, mood), ""
+    if not music and not a.no_music_download:
+        music, credit = fetch_music(mood, "music_cache", used)
+    if not music:
+        music = synth_music(mood, dur, Path(tmp) / f"music_{tag}.wav")
+    return music, credit
+
+
+def hashtags(game):
+    tag = re.sub(r"\W", "", game)
+    return (f"#{tag} " if tag else "") + "#gaming #cutscene"
+
+
+def build_lore_short(job, a, tmp, used):
+    """The separate narrated 'Did you know?' Short. Returns (file, metadata) or None."""
+    game, src = job.get("game"), job.get("sources") or []
+    if not game or not src:
+        return None
+    tag = job.get("tag") or "lore"
+    first = src[0]
+    sc = make_lore_script(game, grab_frames(first["video"], [first["s"] + (first["e"] - first["s"]) * f
+                                                              for f in (0.2, 0.5, 0.8)]))
+    if not sc:
+        print("  Lore video skipped: not enough confident facts about this game.")
+        return None
+    narr = Path(tmp) / f"narr_{tag}.wav"
+    if not tts(sc["script"], narr, tmp):
+        return None
+    dur = media_duration(narr)
+    if dur > 57:
+        print(f"  Lore video skipped: narration is {dur:.0f}s, too long for a Short.")
+        return None
+    try:
+        words = words_from_audio(narr)[1] or even_words(sc["script"], dur)
+    except Exception:
+        words = even_words(sc["script"], dur)
+    segments, covered, off, need = [], 0.0, 0.0, dur + 1.5
+    for _ in range(60):                                      # ~6s pieces of footage, best clips first
+        added = False
+        for c in src:
+            s_ = c["s"] + off
+            if s_ + 3 <= c["e"]:
+                e_ = min(c["e"], s_ + 6)
+                segments.append((c["video"], s_, e_))
+                covered += e_ - s_
+                added = True
+                if covered >= need:
+                    break
+        if covered >= need:
+            break
+        if not added and not segments:
+            return None
+        off = off + 6 if added else 0.0                      # out of fresh footage: reuse from the start
+    mood = sc.get("mood", "calm")
+    music, credit = choose_music(a, mood, dur + 2, tmp, tag, used)
+    out = Path(a.out) / f"{tag}.mp4"
+    render_lore(segments, narr, dur, words, sc.get("hook") or "Did you know?", game, music, out,
+                a.font, a.layout, a.bg)
+    desc = sc.get("description", "") + "\n\n" + hashtags(game) + " #lore #didyouknow"
+    if credit:
+        desc += "\n\nMusic: " + credit
+    if job.get("credit"):
+        desc += "\n\n" + job["credit"]
+    print(f"[lore] {out} ({dur:.0f}s narration) '{sc.get('hook')}'")
+    return out, {"title": sc.get("title") or f"{game} lore you didn't know", "description": desc,
+                 "tags": sc.get("tags") or [game, "lore", "gaming"]}
+
+
+def build_clip_short(job, a, tmp, games, used):
+    """A normal cutscene Short with captions, hook text and music. Returns (file, metadata)."""
+    video, n, s_, e_ = job["video"], job["n"], job["s"], job["e"]
+    tr = transcribe(video, s_, e_, tmp)
+    game = job.get("game") or games.get(video)
+    if not game:
+        game = games[video] = detect_game(video, tr["text"])
+        print(f"Game: {game}")
+    frames = grab_frames(video, [s_ + (e_ - s_) * f for f in (0.2, 0.5, 0.8)])
+    meta = make_metadata(game, tr["text"], frames)
+    meta["description"] += "\n\n" + hashtags(game)
+    if job.get("credit"):
+        meta["description"] += "\n\n" + job["credit"]
+    music, credit = choose_music(a, meta.get("mood", "epic"), e_ - s_ + 1, tmp, n, used)
+    if credit:
+        meta["description"] += "\n\nMusic: " + credit
+    out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
+    render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg,
+           tr["words"], meta.get("cta", ""), meta.get("beats"))
+    print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s, rating {job.get('score', 0) * 10:.1f}/10) '{meta['hook']}'")
+    return out, meta
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("videos", nargs="*")
@@ -609,12 +843,18 @@ def main():
     ap.add_argument("--bg", default="blur", choices=["blur", "black"], help="background around the video")
     ap.add_argument("--no-music-download", action="store_true",
                     help="never download tracks (use only music/ and the built-in synthesized pads)")
+    ap.add_argument("--min-rating", type=float, default=2.5,
+                    help="0-10: skip clips rated below this, but only when a video has 8+ candidates "
+                         "(the best clip is always kept). 0 = never skip")
+    ap.add_argument("--no-lore", action="store_true", help="do not make the narrated 'Did you know?' lore Shorts")
     ap.add_argument("--credit", help="credit line appended to every description")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
     ap.add_argument("--analyze-json", help="analyse the videos, write their ranked clips here, then stop")
     ap.add_argument("--jobs", help="JSON list of clips to render and upload (used by the queue runner)")
     a = ap.parse_args()
+    global MIN_SCORE
+    MIN_SCORE = a.min_rating / 10
 
     if a.analyze_json:                      # analysis only: rank the best clips of each video
         out = {}
@@ -645,9 +885,14 @@ def main():
         for video in a.videos:
             with tempfile.TemporaryDirectory() as tmp:
                 total = auto_count(video) if a.count == "auto" else int(a.count)
-                for n, (s_, e_, sc) in enumerate(pick_clips(video, total, tmp), 1):
-                    plan.append({"video": video, "n": n, "s": s_, "e": e_, "score": sc,
-                                 "game": a.game, "credit": a.credit})
+                vclips = [{"video": video, "n": n, "s": s_, "e": e_, "score": sc,
+                           "game": a.game, "credit": a.credit}
+                          for n, (s_, e_, sc) in enumerate(pick_clips(video, total, tmp), 1)]
+            if vclips and not a.no_lore:        # one narrated "Did you know?" Short per video
+                vclips.insert(min(2, len(vclips)), {
+                    "lore": True, "game": a.game, "credit": a.credit, "tag": f"{Path(video).stem}_lore",
+                    "sources": [{"video": c["video"], "s": c["s"], "e": c["e"]} for c in vclips[:6]]})
+            plan += vclips
         batch = plan[a.skip:a.skip + a.per_run]
         stats["total"], stats["end"] = len(plan), a.skip + len(batch)
         print(f"{len(plan)} good clips found; making {len(batch)} now (clips {a.skip + 1}-{stats['end']}).")
@@ -655,29 +900,15 @@ def main():
     games, used_tracks = {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         for job in batch:
-            video, n, s_, e_ = job["video"], job["n"], job["s"], job["e"]
-            tr = transcribe(video, s_, e_, tmp)
-            game = job.get("game") or games.get(video)
-            if not game:
-                game = games[video] = detect_game(video, tr["text"])
-                print(f"Game: {game}")
-            frames = grab_frames(video, [s_ + (e_ - s_) * f for f in (0.2, 0.5, 0.8)])
-            meta = make_metadata(game, tr["text"], frames)
-            tag = re.sub(r"\W", "", game)
-            meta["description"] += "\n\n" + (f"#{tag} " if tag else "") + "#gaming #cutscene"
-            if job.get("credit"):
-                meta["description"] += "\n\n" + job["credit"]
-            mood, music_credit = meta.get("mood", "epic"), ""
-            music = pick_music(a.music_dir, mood)                       # 1. your own tracks
-            if not music and not a.no_music_download:                   # 2. free download (credited)
-                music, music_credit = fetch_music(mood, "music_cache", used_tracks)
-            if not music:                                               # 3. synthesized pad
-                music = synth_music(mood, e_ - s_ + 1, Path(tmp) / f"music_{n}.wav")
-            if music_credit:
-                meta["description"] += "\n\nMusic: " + music_credit
-            out = Path(a.out) / f"{job.get('tag') or Path(video).stem}_short{n}.mp4"
-            render(video, s_, e_, meta["hook"], game, music, out, a.font, a.layout, a.bg, tr["words"], meta.get("cta", ""), meta.get("beats"))
-            print(f"[{n}] {out} ({s_:.0f}-{e_:.0f}s) '{meta['hook']}'")
+            if job.get("lore"):
+                if a.no_lore:
+                    continue
+                res = build_lore_short(job, a, tmp, used_tracks)
+            else:
+                res = build_clip_short(job, a, tmp, games, used_tracks)
+            if not res:
+                continue
+            out, meta = res
             if yt:
                 vid = upload_with_retry(yt, out, meta, a.privacy, slot.astimezone(dt.timezone.utc))
                 if vid:
@@ -694,3 +925,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+1
