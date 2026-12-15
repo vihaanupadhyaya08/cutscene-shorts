@@ -11,6 +11,9 @@ on:
       layout:
         description: "square = 1:1 window on the action, fill = 9:16 window, fit = whole frame"
         default: "square"
+      lore:
+        description: "on = also make a separate narrated 'Did you know?' lore Short per video; off = skip them"
+        default: "on"
       background:
         description: "blur or black (area around the video)"
         default: "blur"
@@ -43,7 +46,7 @@ jobs:
           deno-version: v2.x
 
       - name: Install ffmpeg and fonts
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core espeak-ng
 
       - name: Install Python deps
         run: pip install -r requirements.txt
@@ -60,6 +63,7 @@ jobs:
           COUNT: ${{ inputs.count || 'auto' }}
           LAYOUT: ${{ inputs.layout || 'square' }}
           BG: ${{ inputs.background || 'blur' }}
+          LORE: ${{ inputs.lore || 'on' }}
           PUBLISH_TIME: ${{ inputs.publish_time || '15:00' }}
           TZNAME: ${{ inputs.timezone || vars.TIMEZONE || 'Asia/Kolkata' }}
         run: python queue_runner.py
