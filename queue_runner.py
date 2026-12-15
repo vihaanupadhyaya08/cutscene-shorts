@@ -113,19 +113,25 @@ def build_pool(state, todo):
                 print("  No video found (Drive links must be shared as 'Anyone with the link').")
                 continue
             an = Path(tempfile.gettempdir()) / "analysis.json"
-            gen(*videos, "--analyze-json", str(an), "--count", COUNT, *(["--game", game] if game else []))
+            gen(*videos, "--analyze-json", str(an), "--count", COUNT,
+                "--min-rating", os.environ.get("MIN_RATING", "2.5"), *(["--game", game] if game else []))
             data = json.loads(an.read_text()) if an.exists() else {}
             an.unlink(missing_ok=True)
         clips = [{"file": os.path.basename(v), "n": n, "s": s, "e": e, "score": sc}
                  for v, d in data.items() for n, s, e, sc in d["clips"]]
         game = game or next((d["game"] for d in data.values() if d["game"]), "")
+        print("  clip ratings (0-10, relative within this video): "
+              + ", ".join(f"{c['score'] * 10:.1f}" for c in sorted(clips, key=lambda c: -c["score"])))
         if not clips:
             print("  No good clips found in this video; skipping it.")
             state["skipped"][url] = "no good clips found"
             state["done"].append(url)
             continue
         clips.sort(key=lambda c: -c["score"])
-        per_item.append([dict(c, i=len(items)) for c in clips])
+        entries = [dict(c, i=len(items)) for c in clips]
+        if os.environ.get("LORE", "on") != "off":      # one narrated "Did you know?" Short per video
+            entries.insert(min(2, len(entries)), {"i": len(items), "lore": True})
+        per_item.append(entries)
         items.append({"url": url, "game": game, "credit": credit})
     if not items:
         return None
@@ -204,7 +210,17 @@ def step(state):
             paths[i] = {os.path.basename(v): v for v in videos}
         jobs = []
         for e in batch:
-            it, v = pool["items"][e["i"]], paths[e["i"]].get(e["file"])
+            it = pool["items"][e["i"]]
+            if e.get("lore"):                          # footage for the lore Short: this video's best clips
+                best = sorted((c for c in pool["plan"] if c["i"] == e["i"] and not c.get("lore")),
+                              key=lambda c: -c["score"])[:6]
+                src = [{"video": paths[e["i"]][c["file"]], "s": c["s"], "e": c["e"]}
+                       for c in best if c["file"] in paths[e["i"]]]
+                if src:
+                    jobs.append({"lore": True, "game": it["game"], "credit": it["credit"],
+                                 "tag": f"v{e['i']}_lore", "sources": src})
+                continue
+            v = paths[e["i"]].get(e["file"])
             if v:
                 jobs.append({"video": v, "n": e["n"], "s": e["s"], "e": e["e"], "score": e["score"],
                              "game": it["game"], "credit": it["credit"],
@@ -215,6 +231,8 @@ def step(state):
                "--daily-at", os.environ.get("PUBLISH_TIME", "15:00"),
                "--timezone", os.environ.get("TZNAME", "Asia/Kolkata"), "--report", str(REPORT),
                "--layout", os.environ.get("LAYOUT", "square"), "--bg", os.environ.get("BG", "blur")]
+        if os.environ.get("LORE", "on") == "off":
+            cmd += ["--no-lore"]
         if busy and busy > now:
             cmd += ["--after", busy.isoformat()]   # continue right after the last scheduled Short
         rc = gen(*cmd)
