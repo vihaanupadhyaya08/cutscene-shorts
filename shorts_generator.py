@@ -426,9 +426,10 @@ def synth_music(mood, dur, path):
 
 
 # ---------- render ----------
-def plan_crop(video, s, e, layout, samples=12):
+def plan_crop(video, s, e, layout, samples=None):
     """Find where the action is (motion + faces) and drop black letterbox bars.
-    Returns (content box, region-of-interest box), both as (x, y, w, h) in source pixels."""
+    Returns (content box, region-of-interest box) as (x, y, w, h) in source pixels. When the action moves
+    across the screen, the ROI x is an ffmpeg expression of t, so the 1:1 window follows it smoothly."""
     cap = cv2.VideoCapture(str(video))
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     try:                                             # face detection is a bonus; skip it if unavailable
@@ -437,25 +438,29 @@ def plan_crop(video, s, e, layout, samples=12):
     except Exception:
         face = None
     BINS = 64
-    heat, rows = np.zeros(BINS), np.zeros(H)
-    for t in np.linspace(s, max(s, e - 0.6), samples):
+    dur = max(0.5, e - s)
+    n = samples or int(min(30, max(8, dur / 1.5)))
+    times = np.linspace(s, max(s, e - 0.6), n)
+    heats, rows = [], np.zeros(H)
+    for t in times:
+        heat = np.zeros(BINS)
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
         ok1, f1 = cap.read()
         cap.set(cv2.CAP_PROP_POS_MSEC, (t + 0.3) * 1000)
         ok2, f2 = cap.read()
-        if not (ok1 and ok2):
-            continue
-        g1, g2 = cv2.cvtColor(f1, cv2.COLOR_BGR2GRAY), cv2.cvtColor(f2, cv2.COLOR_BGR2GRAY)
-        rows = np.maximum(rows, g1.mean(axis=1))
-        col = cv2.absdiff(g1, g2).astype(np.float32).sum(axis=0)
-        b = np.array([c.sum() for c in np.array_split(col, BINS)])
-        if b.sum() > 0:
-            heat += b / b.sum()                      # each sample gets one vote of motion
-        if face is not None:
-            small = cv2.resize(g1, (W // 2, H // 2))
-            for x, _, w, _ in face.detectMultiScale(small, 1.2, 5, minSize=(30, 30)):
-                lo, hi = int(x / (W // 2) * BINS), int((x + w) / (W // 2) * BINS) + 1
-                heat[lo:hi] += 1.0 / (hi - lo)       # a face counts as one extra vote
+        if ok1 and ok2:
+            g1, g2 = cv2.cvtColor(f1, cv2.COLOR_BGR2GRAY), cv2.cvtColor(f2, cv2.COLOR_BGR2GRAY)
+            rows = np.maximum(rows, g1.mean(axis=1))
+            col = cv2.absdiff(g1, g2).astype(np.float32).sum(axis=0)
+            b = np.array([c.sum() for c in np.array_split(col, BINS)])
+            if b.sum() > 0:
+                heat += b / b.sum()                  # each sample gets one vote of motion
+            if face is not None:
+                small = cv2.resize(g1, (W // 2, H // 2))
+                for x, _, w, _ in face.detectMultiScale(small, 1.2, 5, minSize=(30, 30)):
+                    lo, hi = int(x / (W // 2) * BINS), int((x + w) / (W // 2) * BINS) + 1
+                    heat[lo:hi] += 1.0 / (hi - lo)   # a face counts as one extra vote
+        heats.append(heat)
     cap.release()
     ys = np.where(rows >= 12)[0]                     # rows that are not black bars
     y0, y1 = (int(ys[0]), int(ys[-1]) + 1) if len(ys) and ys[-1] - ys[0] > H * 0.4 else (0, H)
@@ -469,11 +474,45 @@ def plan_crop(video, s, e, layout, samples=12):
         rw = min(cw, int(ch * 9 / 16)) // 2 * 2
         rh = min(ch, int(rw * 16 / 9)) // 2 * 2
     ry = cy + (ch - rh) // 2
-    heat = heat + 0.02 * np.exp(-((np.arange(BINS) - BINS / 2) / (BINS / 4)) ** 2)   # slight centre bias
     L = max(1, round(rw / cw * BINS))
-    start = int(np.argmax(np.convolve(heat, np.ones(L), "valid")))
-    rx = max(0, min(cw - rw, int((start + L / 2) / BINS * cw - rw / 2))) // 2 * 2
-    return content, (rx, ry, rw, rh)
+    idx = np.arange(BINS)
+    centre = 0.02 * np.exp(-((idx - BINS / 2) / (BINS / 4)) ** 2)           # slight centre bias
+
+    kernel = np.hanning(L + 2)[1:-1] + 0.15          # favour windows with the action in the middle
+
+    def best(hv, near=None):                         # window start that holds the most action
+        hv = hv + centre
+        if near is not None:
+            hv = hv + 0.03 * np.exp(-((idx - near) / L) ** 2)               # prefer staying where we are
+        return int(np.argmax(np.convolve(hv, kernel, "valid")))
+
+    def px(st):                                      # window start (bins) -> even pixel x
+        return max(0, min(cw - rw, int((st + L / 2) / BINS * cw - rw / 2))) // 2 * 2
+
+    overall = best(np.sum(heats, axis=0))
+    g = max(1, round(3.0 / (dur / n)))               # one keyframe about every 3 seconds
+    keys, prev = [], overall
+    for i in range(0, n, g):
+        hv = np.sum(heats[i:i + g], axis=0)
+        st = prev if hv.sum() == 0 else best(hv, prev + L / 2)
+        if abs(st - prev) < 0.15 * L:                # small drift: hold still, like a steady camera
+            st = prev
+        keys.append((float(np.mean(times[i:i + g])) - s, px(st)))
+        prev = st
+    xs = [k[1] for k in keys]
+    if len(keys) < 2 or max(xs) - min(xs) < 0.05 * cw:
+        return content, (px(overall), ry, rw, rh)    # the action stays put: fixed window
+    expr = str(xs[-1])                               # follows the action: smooth pan between keyframes
+    for k in range(len(keys) - 2, -1, -1):
+        (t0, x0), (t1, x1) = keys[k], keys[k + 1]
+        expr = f"if(lt(t,{t1:.2f}),{x0}+({x1}-{x0})*(t-{t0:.2f})/{max(t1 - t0, 0.1):.2f},{expr})"
+    expr = f"if(lt(t,{keys[0][0]:.2f}),{xs[0]},{expr})"
+    return content, (expr, ry, rw, rh)
+
+
+def roi_crop(roi):
+    x = f"'{roi[0]}'" if isinstance(roi[0], str) else roi[0]
+    return f"crop={roi[2]}:{roi[3]}:{x}:{roi[1]}"
 
 
 def build_base(layout, bg, cb, roi):
@@ -484,8 +523,8 @@ def build_base(layout, bg, cb, roi):
             f"[0:v]{content},scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,boxblur=30:5[bg]")
     if layout == "fill":
-        return f"[0:v]crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1920[base]"
-    fg = (f"crop={roi[2]}:{roi[3]}:{roi[0]}:{roi[1]},scale=1080:1080" if layout == "square"
+        return f"[0:v]{roi_crop(roi)},scale=1080:1920[base]"
+    fg = (f"{roi_crop(roi)},scale=1080:1080" if layout == "square"
           else f"{content},scale=1080:-2")
     return f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
 
@@ -925,4 +964,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-1
