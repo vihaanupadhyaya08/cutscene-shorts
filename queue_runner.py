@@ -77,7 +77,8 @@ def download(url, dest):
 
 
 POOL_SIZE = int(os.environ.get("POOL_SIZE", "5"))     # videos analysed together
-PER_RUN = int(os.environ.get("PER_RUN", "6"))         # uploads per run (YouTube quota)
+PER_RUN = int(os.environ.get("PER_RUN", "10"))        # Shorts scheduled per daily run
+MAX_AHEAD_DAYS = int(os.environ.get("MAX_AHEAD_DAYS", "60"))   # pause when this far ahead is scheduled
 COUNT = os.environ.get("COUNT", "auto")
 
 
@@ -189,7 +190,7 @@ def main():
 
 def step(state):
     busy = dt.datetime.fromisoformat(state["busy_until"]) if state["busy_until"] else None
-    if busy and busy - now > dt.timedelta(hours=24):
+    if busy and busy - now > dt.timedelta(days=MAX_AHEAD_DAYS):
         print(f"Shorts already scheduled until {busy:%Y-%m-%d %H:%M} UTC. Nothing to do.")
         return 0
 
@@ -244,17 +245,21 @@ def step(state):
             cmd += ["--no-lore"]
         if busy and busy > now:
             cmd += ["--after", busy.isoformat()]   # continue right after the last scheduled Short
+        REPORT.unlink(missing_ok=True)
         rc = gen(*cmd)
 
     report = json.loads(REPORT.read_text()) if REPORT.exists() else {}
-    if report.get("uploaded", 0) > 0:
-        pool["next"] += len(batch)
-        state["busy_until"] = report["last_slot_utc"]
+    done_n = report.get("processed", 0)
+    if done_n > 0 and (report.get("uploaded", 0) > 0 or report.get("failed", 0) == 0):
+        pool["next"] += done_n                        # only jobs that were really finished; the rest wait for tomorrow
+        if report.get("last_slot_utc"):
+            state["busy_until"] = report["last_slot_utc"]
         if pool["next"] >= len(pool["plan"]):
             state["done"] += [it["url"] for it in pool["items"]]
             state["pool"] = None
             print("All videos in this pool are finished.")
-        print(f"Shorts are scheduled until {state['busy_until']}.")
+        print(f"Shorts are scheduled until {state['busy_until']}. "
+              f"{max(0, len(pool['plan']) - pool['next']) if state['pool'] else 0} more are saved for the next runs.")
     else:
         print("Nothing was uploaded; this batch will be retried on the next run.")
     return rc
