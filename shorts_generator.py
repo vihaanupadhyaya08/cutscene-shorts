@@ -911,7 +911,7 @@ def main():
     after = dt.datetime.fromisoformat(a.after) if a.after else None
     slot = first_slot(a.daily_at, a.timezone, after)
     failed = 0
-    stats = {"uploaded": 0, "failed": 0, "last_slot_utc": None}
+    stats = {"uploaded": 0, "failed": 0, "processed": 0, "last_slot_utc": None}
     if a.report:
         import atexit   # runs even when we exit early (e.g. quota reached)
         atexit.register(lambda: Path(a.report).write_text(json.dumps(stats)))
@@ -941,11 +941,13 @@ def main():
         for job in batch:
             if job.get("lore"):
                 if a.no_lore:
+                    stats["processed"] += 1
                     continue
                 res = build_lore_short(job, a, tmp, used_tracks)
             else:
                 res = build_clip_short(job, a, tmp, games, used_tracks)
-            if not res:
+            if not res:                       # skipped (e.g. no confident lore facts)
+                stats["processed"] += 1
                 continue
             out, meta = res
             if yt:
@@ -958,6 +960,7 @@ def main():
                 else:
                     failed += 1
                     stats["failed"] += 1
+            stats["processed"] += 1           # finished with this job (a quota stop leaves the rest for tomorrow)
     if failed:
         raise SystemExit(f"{failed} upload(s) failed after 3 attempts each")
 
