@@ -157,7 +157,16 @@ def write_status(state):
         else:
             st = "Waiting"
         rows.append(f"| {url} {('(' + game + ')') if game else ''} | {st} |")
-    text = "## Queue status\n\n" + "\n".join(rows) + "\n"
+    sched = ""
+    if state.get("busy_until"):                      # the remembered schedule: one Short per day
+        from zoneinfo import ZoneInfo
+        tzn = {"IST": "Asia/Kolkata"}.get(os.environ.get("TZNAME", "Asia/Kolkata").upper(),
+                                          os.environ.get("TZNAME", "Asia/Kolkata"))
+        last = dt.datetime.fromisoformat(state["busy_until"]).astimezone(ZoneInfo(tzn))
+        nxt = last + dt.timedelta(days=1)
+        sched = (f"**Last Short scheduled for:** {last:%a %d %b %Y, %H:%M %Z}  \n"
+                 f"**Next Short will be scheduled for:** {nxt:%a %d %b %Y, %H:%M %Z}\n\n")
+    text = "## Queue status\n\n" + sched + "\n".join(rows) + "\n"
     Path("status.md").write_text(text)
     print("\n" + text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
