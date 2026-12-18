@@ -17,6 +17,9 @@ on:
       background:
         description: "blur or black (area around the video)"
         default: "blur"
+      per_run:
+        description: "How many Shorts to schedule per run"
+        default: "10"
       publish_time:
         description: Daily publish time, 24h HH:MM (15:00 = 3 PM)
         default: "15:00"
@@ -64,6 +67,7 @@ jobs:
           LAYOUT: ${{ inputs.layout || 'square' }}
           BG: ${{ inputs.background || 'blur' }}
           LORE: ${{ inputs.lore || 'on' }}
+          PER_RUN: ${{ inputs.per_run || '10' }}
           PUBLISH_TIME: ${{ inputs.publish_time || '15:00' }}
           TZNAME: ${{ inputs.timezone || vars.TIMEZONE || 'Asia/Kolkata' }}
         run: python queue_runner.py
