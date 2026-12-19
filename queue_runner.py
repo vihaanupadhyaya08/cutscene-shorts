@@ -232,6 +232,14 @@ def main():
         write_status(state)
 
 
+def finish_pool(state, pool):
+    state["done"] += [it["url"] for it in pool["items"] if it["url"] not in state["done"]]
+    for it in pool["items"]:                          # finished: free the saved copy
+        shutil.rmtree(cache_dir(it["url"]), ignore_errors=True)
+    state["pool"] = None
+    print("All videos in this pool are finished.")
+
+
 def step(state):
     busy = dt.datetime.fromisoformat(state["busy_until"]) if state["busy_until"] else None
     if busy and busy - now > dt.timedelta(days=MAX_AHEAD_DAYS):
@@ -250,18 +258,47 @@ def step(state):
             return 1
         print(f"Pool ready: {len(pool['items'])} videos, {len(pool['plan'])} clips mixed together.")
 
-    batch = pool["plan"][pool["next"]:pool["next"] + PER_RUN]
     with tempfile.TemporaryDirectory() as tmp:
-        paths = {}
-        for i in sorted({e["i"] for e in batch}):
-            d = Path(tmp) / f"v{i}"
-            d.mkdir()
-            try:
-                videos, _ = download(pool["items"][i]["url"], d)
-            except Exception as ex:
-                print(f"Download failed (retry on the next run): {ex}")
-                return 1
-            paths[i] = {os.path.basename(v): v for v in videos}
+        fails = state.setdefault("fails", {})
+        paths, dead = {}, set()
+        while True:      # download what this batch needs; a video that fails goes to the back of the line
+            batch = pool["plan"][pool["next"]:pool["next"] + PER_RUN]
+            new_dead = set()
+            for i in sorted({e["i"] for e in batch} - dead - set(paths)):
+                url = pool["items"][i]["url"]
+                d = Path(tmp) / f"v{i}"
+                d.mkdir(exist_ok=True)
+                try:
+                    videos, _ = download(url, d)
+                    if not videos:
+                        raise RuntimeError("no video found in the download")
+                    paths[i] = {os.path.basename(v): v for v in videos}
+                    fails.pop(url, None)
+                except Exception as ex:
+                    print(f"Download failed for {url}: {ex}")
+                    fails[url] = fails.get(url, 0) + 1
+                    new_dead.add(i)
+            if not new_dead:
+                break
+            dead |= new_dead
+            head, rest = pool["plan"][:pool["next"]], pool["plan"][pool["next"]:]
+            pool["plan"] = head + [e for e in rest if e["i"] not in dead] + [e for e in rest if e["i"] in dead]
+        for i in sorted(dead):                       # a video that failed 3 runs in a row is dropped
+            url = pool["items"][i]["url"]
+            if fails.get(url, 0) >= 3:
+                print(f"Giving up on {url}: the download failed 3 runs in a row. Its remaining clips are skipped.")
+                state["skipped"][url] = "download kept failing"
+                if url not in state["done"]:
+                    state["done"].append(url)
+                fails.pop(url, None)
+                pool["plan"] = pool["plan"][:pool["next"]] + [e for e in pool["plan"][pool["next"]:] if e["i"] != i]
+        batch = [e for e in pool["plan"][pool["next"]:pool["next"] + PER_RUN] if e["i"] not in dead]
+        if not batch:
+            if pool["next"] >= len(pool["plan"]):
+                finish_pool(state, pool)
+                return 0
+            print("The videos that are next could not be downloaded; will retry on the next run.")
+            return 1
         jobs = []
         for e in batch:
             it = pool["items"][e["i"]]
@@ -270,15 +307,13 @@ def step(state):
                               key=lambda c: -c["score"])[:6]
                 src = [{"video": paths[e["i"]][c["file"]], "s": c["s"], "e": c["e"]}
                        for c in best if c["file"] in paths[e["i"]]]
-                if src:
-                    jobs.append({"lore": True, "game": it["game"], "credit": it["credit"],
-                                 "tag": f"v{e['i']}_lore", "sources": src})
+                jobs.append({"lore": True, "game": it["game"], "credit": it["credit"],
+                             "tag": f"v{e['i']}_lore", "sources": src} if src else {"skip": True})
                 continue
             v = paths[e["i"]].get(e["file"])
-            if v:
-                jobs.append({"video": v, "n": e["n"], "s": e["s"], "e": e["e"], "score": e["score"],
-                             "game": it["game"], "credit": it["credit"],
-                             "tag": f"v{e['i']}_{Path(e['file']).stem}"})
+            jobs.append({"video": v, "n": e["n"], "s": e["s"], "e": e["e"], "score": e["score"],
+                         "game": it["game"], "credit": it["credit"],
+                         "tag": f"v{e['i']}_{Path(e['file']).stem}"} if v else {"skip": True})
         jp = Path(tmp) / "jobs.json"
         jp.write_text(json.dumps(jobs))
         cmd = ["--jobs", str(jp), "--music-dir", "music", "--upload",
@@ -301,11 +336,7 @@ def step(state):
         if report.get("last_slot_utc"):
             state["busy_until"] = report["last_slot_utc"]
         if pool["next"] >= len(pool["plan"]):
-            state["done"] += [it["url"] for it in pool["items"]]
-            for it in pool["items"]:                  # finished: free the saved copy
-                shutil.rmtree(cache_dir(it["url"]), ignore_errors=True)
-            state["pool"] = None
-            print("All videos in this pool are finished.")
+            finish_pool(state, pool)
         print(f"Shorts are scheduled until {state['busy_until']}. "
               f"{max(0, len(pool['plan']) - pool['next']) if state['pool'] else 0} more are saved for the next runs.")
     else:
