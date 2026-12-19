@@ -950,6 +950,9 @@ def main():
     games, used_tracks = {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         for job in batch:
+            if job.get("skip"):               # nothing to make for this slot (e.g. a missing file)
+                stats["processed"] += 1
+                continue
             if job.get("lore"):
                 if a.no_lore:
                     stats["processed"] += 1
