@@ -19,6 +19,7 @@ import numpy as np
 from scenedetect import ContentDetector, detect
 
 MIN_LEN, MAX_LEN = 20, 58          # Shorts must stay under 60s
+CRF, PRESET = "17", "medium"          # output quality: lower CRF = sharper (and bigger files)
 MIN_SCORE = 0.25                   # skip the dullest windows (score is 0-1)
 MOODS = ["epic", "sad", "tense", "calm", "action", "mystery"]
 FONTS = [
@@ -241,6 +242,9 @@ def grab_frames(video, times):
     return blocks
 
 
+_LAST_LLM = 0.0
+
+
 def llm(content):
     """Ask an AI model (images + text). Uses Gemini (free tier) if GEMINI_API_KEY is set,
     otherwise Claude if ANTHROPIC_API_KEY is set. Raises if neither is available."""
@@ -257,18 +261,31 @@ def llm(content):
         # newest first; falls back to the older model if the newer one is unavailable on your plan
         models = [os.environ["GEMINI_MODEL"]] if os.environ.get("GEMINI_MODEL") \
             else ["gemini-3.5-flash", "gemini-2.5-flash"]
+        import time, urllib.error
+        global _LAST_LLM
+        time.sleep(max(0.0, 4.0 - (time.time() - _LAST_LLM)))      # stay under the free tier's per-minute limit
         last = None
         for model in models:
-            try:
-                req = urllib.request.Request(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    data=json.dumps({"contents": [{"parts": parts}]}).encode(),
-                    headers={"Content-Type": "application/json",
-                             "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    return json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception as ex:
-                last = ex
+            for attempt in range(4):
+                try:
+                    req = urllib.request.Request(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        data=json.dumps({"contents": [{"parts": parts}]}).encode(),
+                        headers={"Content-Type": "application/json",
+                                 "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+                    with urllib.request.urlopen(req, timeout=120) as r:
+                        out = json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
+                    _LAST_LLM = time.time()
+                    return out
+                except urllib.error.HTTPError as ex:
+                    last = ex
+                    if ex.code in (429, 500, 503) and attempt < 3:   # busy or rate-limited: wait, then retry
+                        time.sleep(15 * 2 ** attempt)
+                        continue
+                    break
+                except Exception as ex:
+                    last = ex
+                    break
         raise last
     import anthropic
     msg = anthropic.Anthropic().messages.create(
@@ -283,6 +300,8 @@ def detect_game(video, transcript=""):
     dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / (cap.get(cv2.CAP_PROP_FPS) or 30)
     cap.release()
     guess = re.sub(r"[_\-]+", " ", Path(video).stem).strip()
+    if guess.lower() in ("", "input", "video"):
+        guess = "this game"
     try:
         content = grab_frames(video, [dur * f for f in (0.1, 0.35, 0.6, 0.85)])
         content.append({"type": "text", "text":
@@ -302,7 +321,8 @@ def detect_game(video, transcript=""):
 
 def make_metadata(game, transcript, frames=None):
     fallback = {"hook": "Wait for it", "beats": [], "cta": "Would you do it?", "mood": "epic",
-                "title": f"{game} cutscene that gives me chills",
+                "title": (f"{game} cutscene that gives me chills" if game != "this game"
+                          else "This cutscene gives me chills"),
                 "description": f"Best moments from {game}.", "tags": [game, "gaming", "cutscene"]}
     try:
         return json.loads(re.search(r"\{.*\}", llm((frames or []) + [{"type": "text", "text":
@@ -523,9 +543,12 @@ def build_base(layout, bg, cb, roi):
             f"[0:v]{content},scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,boxblur=30:5[bg]")
     if layout == "fill":
-        return f"[0:v]{roi_crop(roi)},scale=1080:1920[base]"
-    fg = (f"{roi_crop(roi)},scale=1080:1080" if layout == "square"
-          else f"{content},scale=1080:-2")
+        up = ",unsharp=5:5:0.5" if roi[3] < 1700 else ""      # enlarging a small source: sharpen a little
+        return f"[0:v]{roi_crop(roi)},scale=1080:1920:flags=lanczos{up}[base]"
+    small = (roi[2] if roi else cb[2]) < 1000                # source narrower than the output: enlarge + sharpen a little
+    up = ",unsharp=5:5:0.5" if small else ""
+    fg = (f"{roi_crop(roi)},scale=1080:1080:flags=lanczos{up}" if layout == "square"
+          else f"{content},scale=1080:-2:flags=lanczos{up}")
     return f"{back};[0:v]{fg}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[base]"
 
 
@@ -581,8 +604,8 @@ def render(video, start, end, hook, game, music, out, font, layout="square", bg=
         cmd += ["-filter_complex", vf + ";" + af, "-map", "[v]", "-map", "[a]"]
     else:
         cmd += ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
-    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-t", str(dur), str(out)]
+    cmd += ["-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-profile:v", "high",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "256k", "-t", str(dur), str(out)]
     run(cmd)
 
 
@@ -591,7 +614,7 @@ def render_segment(video, s, e, out, layout, bg):
     cb, roi = plan_crop(video, s, e, layout, samples=6)
     run(["ffmpeg", "-y", "-ss", str(s), "-t", str(e - s), "-i", str(video), "-filter_complex",
          build_base(layout, bg, cb, roi) + ";[base]fps=30,format=yuv420p[v]", "-map", "[v]", "-an",
-         "-c:v", "libx264", "-preset", "fast", "-crf", "20", str(out)])
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", str(out)])   # near-lossless: re-encoded once more at the end
 
 
 def render_lore(segments, narration, dur, words, hook, game, music, out, font, layout, bg):
@@ -618,8 +641,8 @@ def render_lore(segments, narration, dur, words, hook, game, music, out, font, l
     else:
         af = f"[1:a]apad,atrim=duration={total:.2f}[a]"
     cmd += ["-filter_complex", vf + ";" + af, "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.2f}", str(out)]
+            "-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-profile:v", "high",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "256k", "-t", f"{total:.2f}", str(out)]
     run(cmd)
 
 
@@ -792,7 +815,7 @@ def choose_music(a, mood, dur, tmp, tag, used):
 
 
 def hashtags(game):
-    tag = re.sub(r"\W", "", game)
+    tag = "" if game.lower() == "this game" else re.sub(r"\W", "", game)
     return (f"#{tag} " if tag else "") + "#gaming #cutscene"
 
 
@@ -897,14 +920,17 @@ def main():
                     help="0-10: skip clips rated below this, but only when a video has 8+ candidates "
                          "(the best clip is always kept). 0 = never skip")
     ap.add_argument("--no-lore", action="store_true", help="do not make the narrated 'Did you know?' lore Shorts")
+    ap.add_argument("--crf", default="17", help="video quality, 14 (best/biggest) to 23 (smaller); default 17")
+    ap.add_argument("--preset", default="medium", help="x264 speed/quality: fast, medium or slow")
     ap.add_argument("--credit", help="credit line appended to every description")
     ap.add_argument("--after", help="ISO time; schedule only after this (used by the queue runner)")
     ap.add_argument("--report", help="write a JSON summary here when finished")
     ap.add_argument("--analyze-json", help="analyse the videos, write their ranked clips here, then stop")
     ap.add_argument("--jobs", help="JSON list of clips to render and upload (used by the queue runner)")
     a = ap.parse_args()
-    global MIN_SCORE
+    global MIN_SCORE, CRF, PRESET
     MIN_SCORE = a.min_rating / 10
+    CRF, PRESET = str(a.crf), a.preset
 
     if a.analyze_json:                      # analysis only: rank the best clips of each video
         out = {}
