@@ -6,7 +6,7 @@ mixed (round-robin, so consecutive days come from different videos), and PER_RUN
 uploaded per run, one publish slot per day. Progress lives in state.json; status.md lists
 which videos are processed.
 """
-import datetime as dt, json, os, re, subprocess, sys, tempfile
+import datetime as dt, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 QUEUE, STATE, REPORT = Path("queue.txt"), Path("state.json"), Path("report.json")
@@ -21,6 +21,40 @@ def read_queue():
             url, _, game = line.partition("|")
             items.append((url.strip(), game.strip()))
     return items
+
+
+CACHE = Path("video_cache")
+VIDEO_EXT = (".mp4", ".mkv", ".mov")
+
+
+def cache_dir(url):
+    return CACHE / hashlib.sha1(url.encode()).hexdigest()[:12]
+
+
+def download(url, dest):
+    """Download each video only once. Later runs reuse the saved copy, so Google Drive and
+    YouTube are not hit again and again (which is what triggers their download limits)."""
+    d = cache_dir(url)
+    found = lambda: sorted(str(p) for p in d.rglob("*") if p.suffix.lower() in VIDEO_EXT)
+    if d.exists() and found():
+        credit = (d / "credit.txt").read_text() if (d / "credit.txt").exists() else ""
+        print("  (using the saved copy of this video)")
+        return found(), credit
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        videos, credit = fetch(url, d)
+    except Exception as ex:
+        shutil.rmtree(d, ignore_errors=True)
+        if "public link" in str(ex) or "permission" in str(ex).lower():
+            print("  Google Drive refused the download. Check the file is shared as 'Anyone with the link' "
+                  "(Viewer). If it was working before, Google has paused downloads of this file for a day: "
+                  "make a copy of it in Drive and use the copy's link instead.")
+        raise
+    if videos:
+        (d / "credit.txt").write_text(credit)
+    else:
+        shutil.rmtree(d, ignore_errors=True)
+    return videos, credit
 
 
 class Refused(Exception):
@@ -58,7 +92,7 @@ def download_direct(url, dest):
     return [str(out)]
 
 
-def download(url, dest):
+def fetch(url, dest):
     if re.search(r"\.(mp4|mkv|mov)(\?|$)", url, re.I) or "archive.org/download/" in url:
         return download_direct(url, dest), ""
     if "youtube.com" in url or "youtu.be" in url:
@@ -167,7 +201,17 @@ def write_status(state):
         nxt = last + dt.timedelta(days=1)
         sched = (f"**Last Short scheduled for:** {last:%a %d %b %Y, %H:%M %Z}  \n"
                  f"**Next Short will be scheduled for:** {nxt:%a %d %b %Y, %H:%M %Z}\n\n")
-    text = "## Queue status\n\n" + sched + "\n".join(rows) + "\n"
+    recent = ""
+    if state.get("recent"):
+        from zoneinfo import ZoneInfo
+        tzn2 = {"IST": "Asia/Kolkata"}.get(os.environ.get("TZNAME", "Asia/Kolkata").upper(),
+                                           os.environ.get("TZNAME", "Asia/Kolkata"))
+        lines = ["", "### Uploaded to YouTube (latest 10)", "", "| Short | Goes live |", "|---|---|"]
+        for u in reversed(state["recent"][-10:]):
+            live = dt.datetime.fromisoformat(u["live"]).astimezone(ZoneInfo(tzn2))
+            lines.append(f"| [{u['title']}](https://youtube.com/shorts/{u['id']}) | {live:%a %d %b, %H:%M %Z} |")
+        recent = "\n".join(lines) + "\n"
+    text = "## Queue status\n\n" + sched + "\n".join(rows) + "\n" + recent
     Path("status.md").write_text(text)
     print("\n" + text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -249,6 +293,8 @@ def step(state):
         rc = gen(*cmd)
 
     report = json.loads(REPORT.read_text()) if REPORT.exists() else {}
+    state.setdefault("recent", [])
+    state["recent"] = (state["recent"] + report.get("uploads", []))[-30:]   # what actually reached YouTube
     done_n = report.get("processed", 0)
     if done_n > 0 and (report.get("uploaded", 0) > 0 or report.get("failed", 0) == 0):
         pool["next"] += done_n                        # only jobs that were really finished; the rest wait for tomorrow
@@ -256,6 +302,8 @@ def step(state):
             state["busy_until"] = report["last_slot_utc"]
         if pool["next"] >= len(pool["plan"]):
             state["done"] += [it["url"] for it in pool["items"]]
+            for it in pool["items"]:                  # finished: free the saved copy
+                shutil.rmtree(cache_dir(it["url"]), ignore_errors=True)
             state["pool"] = None
             print("All videos in this pool are finished.")
         print(f"Shorts are scheduled until {state['busy_until']}. "
