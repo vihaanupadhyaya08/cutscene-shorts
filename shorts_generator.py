@@ -636,7 +636,13 @@ def yt_service():
                             token_uri="https://oauth2.googleapis.com/token",
                             client_id=os.environ["YT_CLIENT_ID"],
                             client_secret=os.environ["YT_CLIENT_SECRET"], scopes=scopes)
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except Exception as ex:
+            raise SystemExit(
+                f"YOUTUBE LOGIN FAILED: {ex}\nYour YT_REFRESH_TOKEN has probably expired (Google expires it after "
+                "7 days while the OAuth consent screen is in 'Testing'), or the three YT_ secrets do not match. "
+                "Publish the consent screen ('In production'), do the one-time login again and replace YT_REFRESH_TOKEN.")
         return build("youtube", "v3", credentials=creds)
     creds = None
     if Path("token.json").exists():
@@ -664,6 +670,11 @@ def upload(yt, path, meta, privacy, publish_at=None):
     resp = None
     while resp is None:
         _, resp = req.next_chunk()
+    st = resp.get("status", {})
+    print(f"    YouTube accepted it: privacy={st.get('privacyStatus')}, scheduled for={st.get('publishAt') or 'NOT SCHEDULED'}")
+    if publish_at and not st.get("publishAt"):
+        print("    ! YouTube did not keep the schedule, so this video may stay private. This usually means your "
+              "Google Cloud project has not passed YouTube's API audit. Publish it by hand in YouTube Studio.")
     return resp["id"]
 
 
@@ -911,7 +922,7 @@ def main():
     after = dt.datetime.fromisoformat(a.after) if a.after else None
     slot = first_slot(a.daily_at, a.timezone, after)
     failed = 0
-    stats = {"uploaded": 0, "failed": 0, "processed": 0, "last_slot_utc": None}
+    stats = {"uploaded": 0, "failed": 0, "processed": 0, "last_slot_utc": None, "uploads": []}
     if a.report:
         import atexit   # runs even when we exit early (e.g. quota reached)
         atexit.register(lambda: Path(a.report).write_text(json.dumps(stats)))
@@ -955,6 +966,8 @@ def main():
                 if vid:
                     print(f"    uploaded, goes live {slot:%Y-%m-%d %H:%M %Z}: https://youtube.com/shorts/{vid}")
                     stats["uploaded"] += 1
+                    stats["uploads"].append({"id": vid, "title": meta["title"],
+                                             "live": slot.astimezone(dt.timezone.utc).isoformat()})
                     stats["last_slot_utc"] = slot.astimezone(dt.timezone.utc).isoformat()
                     slot += dt.timedelta(days=1)   # next short = next day, same time
                 else:
